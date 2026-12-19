@@ -210,7 +210,7 @@ typedef struct {
 #define ADTS_HEADER_BYTES 7
 #define ADTS_MARK_STRIDE 32		 // one bookmark every so many frames
 #define ADTS_MAX_MARKS 8192		 // ~7 hours at 1024 samples: past that, thin out
-#define ADTS_SEEK_RUNUP 2		 // frames of run-up after a seek
+#define ADTS_SEEK_RUNUP 8		 // frames of run-up after a seek (AAC decoder warm-up)
 #define ADTS_IN_CHUNK 8192		 // how much is fed to the decoder at a time
 #define ADTS_PCM_CAPACITY (2048 * 8) // one HE-AAC frame, eight channels
 
@@ -2876,6 +2876,14 @@ void decoder_amp_set_seek_target(decoder_t *dec, uint64_t frame) {
 	}
 }
 
+bool decoder_amp_seek_request(decoder_t *dec, uint64_t frame) {
+	return dec && dec->amp_file && ampstream_file_request_seek(dec->amp_file, frame);
+}
+
+bool decoder_amp_seek_pending(decoder_t *dec) {
+	return dec && dec->amp_file && ampstream_file_seek_pending(dec->amp_file);
+}
+
 bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds) {
 	if (!dec || !dec->amp_file || !seconds || sample_rate <= 0 || dec->total_pcm_frames == 0) {
 		return false;
@@ -3935,15 +3943,21 @@ static int amp_seek_adts(decoder_t *dec, uint64_t frame) {
 		per = 1024;
 	}
 	uint64_t target = amp_seek_clamp(dec, frame);
+	uint64_t runup_span = (uint64_t)per * ADTS_SEEK_RUNUP;
+	// Ask for a checkpoint at or before the run-up window, not merely before
+	// the target: when target lands exactly on a checkpoint (common after an
+	// HLS segment jump whose base is snapped to the frame grid) the hint would
+	// otherwise leave no access units for decoder warm-up.
+	uint64_t seek_at = target > runup_span ? target - runup_span : 0;
 	ampstream_seek_point_t hint = {0, 0};
-	if (!ampstream_file_seek_hint(dec->amp_file, target, &hint) || hint.frame > target) {
+	if (!ampstream_file_seek_hint(dec->amp_file, seek_at, &hint) || hint.frame > target) {
 		hint.frame = 0;
 		hint.offset = 0;
 	}
 	uint64_t delta = target - hint.frame;
 	uint64_t start_delta = delta;
-	if (start_delta >= (uint64_t)per * ADTS_SEEK_RUNUP) {
-		start_delta -= (uint64_t)per * ADTS_SEEK_RUNUP;
+	if (start_delta >= runup_span) {
+		start_delta -= runup_span;
 	} else {
 		start_delta = 0;
 	}
@@ -3971,8 +3985,8 @@ static int amp_seek_adts(decoder_t *dec, uint64_t frame) {
 	s->in_used = 0;
 	s->pcm_frames = 0;
 	s->pcm_read = 0;
-	s->skip_frames = drop;
 	aacdec_flush(s->aac);
+	s->skip_frames = drop;
 	return 1;
 }
 

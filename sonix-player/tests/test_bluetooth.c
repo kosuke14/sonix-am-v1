@@ -92,6 +92,27 @@ static bool fake_apply(int freq) {
 	return true;
 }
 
+static void test_encoder_thread_filter(void) {
+	/* Only bluealsa's A2DP codec threads may be raised to FIFO. Manager,
+	 * transport and SCO threads must stay SCHED_OTHER: promoting them froze the
+	 * UI and playback on the single core. */
+	assert(bluetooth_thread_is_a2dp_encoder("ba-a2dp-sbc"));
+	assert(bluetooth_thread_is_a2dp_encoder("ba-a2dp-aac"));
+	assert(bluetooth_thread_is_a2dp_encoder("ba-a2dp-aptx"));
+	assert(bluetooth_thread_is_a2dp_encoder("ba-a2dp-aptx-hd"));
+	assert(bluetooth_thread_is_a2dp_encoder("ba-a2dp-ldac"));
+	assert(bluetooth_thread_is_a2dp_encoder("ba-a2dp-uat"));
+	assert(bluetooth_thread_is_a2dp_encoder("ba-a2dp-uat_tws"));
+	assert(!bluetooth_thread_is_a2dp_encoder("ba-th-manager"));
+	assert(!bluetooth_thread_is_a2dp_encoder("ba-transport"));
+	assert(!bluetooth_thread_is_a2dp_encoder("ba-rfcomm"));
+	assert(!bluetooth_thread_is_a2dp_encoder("ba-sco-enc"));
+	assert(!bluetooth_thread_is_a2dp_encoder("ba-sco-dec"));
+	assert(!bluetooth_thread_is_a2dp_encoder("bluealsa"));
+	assert(!bluetooth_thread_is_a2dp_encoder(""));
+	assert(!bluetooth_thread_is_a2dp_encoder(NULL));
+}
+
 static void test_a2dp_directions(void) {
 	btafh_follow_t follow = {0};
 	g_enabled = false;
@@ -1714,6 +1735,7 @@ static void test_spawn_daemon_releases_card_descriptors(void) {
 int main(void) {
 	car_restart = fake_car_restart; // never the real one here, see the stubs at the top
 	test_rx_request_queue();
+	test_encoder_thread_filter();
 	test_a2dp_directions();
 	test_startup_waits();
 	test_process_matching();

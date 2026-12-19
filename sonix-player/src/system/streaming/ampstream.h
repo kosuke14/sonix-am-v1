@@ -100,6 +100,13 @@ bool ampstream_file_seek_payload(ampstream_file_t *file, long offset);
 // While the audio thread waits for a forward seek point, let the producer run
 // without its Bluetooth-friendly pacing window until it reaches the target.
 void ampstream_file_set_seek_target(ampstream_file_t *file, uint64_t frame);
+// Request a seek target. For a far forward target (or a backward target in a
+// region already skipped by an earlier jump), the producer jumps to the HLS
+// segment containing the target instead of decrypting every segment in between.
+// True when a jump/restart is pending; poll ampstream_file_seek_pending() and
+// the produced frame count before computing a seek hint.
+bool ampstream_file_request_seek(ampstream_file_t *file, uint64_t frame);
+bool ampstream_file_seek_pending(const ampstream_file_t *file);
 
 // Where a just-started stream is on its way to the first playable buffer.
 // WAIT means the producer has not yet written its header and initial reserve

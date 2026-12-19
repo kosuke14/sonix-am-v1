@@ -741,8 +741,8 @@ int main(void) {
 		at += got;
 	}
 	uint64_t target = 640000; // 10,000 AUs, well past the initial pace window
-	decoder_amp_set_seek_target(dec, target);
-	for (int i = 0; i < 500 && decoder_seekable_limit(dec) < target; i++) {
+	decoder_amp_seek_request(dec, target);
+	for (int i = 0; i < 500 && (decoder_seekable_limit(dec) < target || decoder_amp_seek_pending(dec)); i++) {
 		usleep(10000);
 	}
 	assert(decoder_seekable_limit(dec) >= target);

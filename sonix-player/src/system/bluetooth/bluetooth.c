@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <sched.h>
 #include <strings.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -581,6 +582,85 @@ static bool process_running(const char *name) {
 	int found = 0;
 	for_each_process(name, count_one, &found);
 	return found > 0;
+}
+
+// Stock bluealsa names its per-stream A2DP codec threads ba-a2dp-<codec>:
+// ba-a2dp-sbc, ba-a2dp-aac, ba-a2dp-aptx, ba-a2dp-aptx-hd, ba-a2dp-ldac,
+// ba-a2dp-uat and ba-a2dp-uat_tws. Everything else in the daemon -- manager,
+// transport, RFCOMM and SCO helpers -- is setup/control work. Only the codec
+// threads have a hard packet deadline; raising the control threads to FIFO let
+// them starve the UI and playback thread on the single core (1.8.0.12 froze),
+// while leaving the codec threads at SCHED_OTHER let decode/UI bursts starve
+// the encoder and caused the Bluetooth dropouts again (1.8.0.13). Match the
+// exact A2DP codec prefix so only the deadline-bound threads are promoted.
+static bool bluetooth_thread_is_a2dp_encoder(const char *comm) {
+	return comm && strncmp(comm, "ba-a2dp-", 8) == 0;
+}
+
+typedef struct {
+	int priority;
+	int total;
+	int raised;
+} bt_promote_t;
+
+static void promote_encoder_proc(pid_t pid, void *user) {
+	bt_promote_t *ctx = user;
+	char dir[320];
+	snprintf(dir, sizeof(dir), "/proc/%d/task", (int)pid);
+	DIR *tasks = opendir(dir);
+	if (!tasks) {
+		return;
+	}
+	struct sched_param sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.sched_priority = ctx->priority;
+	struct dirent *de;
+	while ((de = readdir(tasks)) != NULL) {
+		if (de->d_name[0] < '0' || de->d_name[0] > '9') {
+			continue;
+		}
+		char comm_path[384], comm[64] = "";
+		snprintf(comm_path, sizeof(comm_path), "%.300s/%.64s/comm", dir, de->d_name);
+		FILE *f = fopen(comm_path, "r");
+		if (!f) {
+			continue;
+		}
+		if (fgets(comm, sizeof(comm), f)) {
+			comm[strcspn(comm, "\r\n")] = '\0';
+		}
+		fclose(f);
+		if (!bluetooth_thread_is_a2dp_encoder(comm)) {
+			continue;
+		}
+		pid_t tid = (pid_t)strtol(de->d_name, NULL, 10);
+		ctx->total++;
+		int policy = sched_getscheduler(tid);
+		if (policy == SCHED_FIFO || policy == SCHED_RR) {
+			struct sched_param current;
+			if (sched_getparam(tid, &current) == 0 &&
+				current.sched_priority >= ctx->priority) {
+				continue;
+			}
+		}
+		if (sched_setscheduler(tid, SCHED_FIFO, &sp) == 0) {
+			ctx->raised++;
+		}
+	}
+	closedir(tasks);
+}
+
+bool bluetooth_promote_encoder_threads(void) {
+	int wanted = (int)config_get_int("bluetooth", "io_rt_priority", 12);
+	if (wanted <= 0 || wanted > 99) {
+		return false;
+	}
+	bt_promote_t ctx = {.priority = wanted, .total = 0, .raised = 0};
+	for_each_process("bluealsa", promote_encoder_proc, &ctx);
+	if (ctx.raised > 0) {
+		fprintf(stderr, "bluetooth: A2DP encoder threads raised to SCHED_FIFO %d (%d of %d A2DP threads)\n",
+				wanted, ctx.raised, ctx.total);
+	}
+	return ctx.raised > 0;
 }
 
 // Kilobytes of resident memory held by the processes with this name. Only for

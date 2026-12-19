@@ -77,12 +77,14 @@ int main(void) {
 	long max_secs = getenv("AMP_HOST_MAX_SECS") ? atol(getenv("AMP_HOST_MAX_SECS")) : 0;
 	bool realtime = getenv("AMP_HOST_REALTIME") && atoi(getenv("AMP_HOST_REALTIME")) != 0;
 	double seek_secs = getenv("AMP_HOST_SEEK_SECS") ? atof(getenv("AMP_HOST_SEEK_SECS")) : 0.0;
+	double seek2_secs = getenv("AMP_HOST_SEEK2_SECS") ? atof(getenv("AMP_HOST_SEEK2_SECS")) : 0.0;
 	int repeat = getenv("AMP_HOST_REPEAT") ? atoi(getenv("AMP_HOST_REPEAT")) : 1;
 	bool null_pcm = getenv("AMP_HOST_NULL_PCM") && atoi(getenv("AMP_HOST_NULL_PCM")) != 0;
 	bool any_failed = false;
 	for (int round = 0; round < repeat && !any_failed; round++) {
 	for (int ti = 0; ti < queued; ti++) {
-		bool sought = false;
+		int seeks_done = 0;
+		uint64_t seek_anchor = 0;
 		struct timespec t0, t1;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		ampstream_prepare(paths[ti], sizeof(paths[ti]));
@@ -118,25 +120,32 @@ int main(void) {
 		int rate = decoder_sample_rate(dec) > 0 ? decoder_sample_rate(dec) : 48000;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		for (;;) {
-			if (seek_secs > 0.0 && !sought && frames >= (unsigned long long)rate * 2) {
-				sought = true;
-				uint64_t target = (uint64_t)(seek_secs * (double)rate);
+			bool want_first = seek_secs > 0.0 && seeks_done == 0 &&
+							  frames >= (unsigned long long)rate * 2;
+			bool want_second = seek2_secs > 0.0 && seeks_done == 1 &&
+							   frames >= seek_anchor + (unsigned long long)rate * 2;
+			if (want_first || want_second) {
+				double to_secs = want_first ? seek_secs : seek2_secs;
+				uint64_t target = (uint64_t)(to_secs * (double)rate);
 				uint64_t total = decoder_total_pcm_frames(dec);
 				if (total > 0 && target >= total) {
 					target = total - 1;
 				}
-				decoder_amp_set_seek_target(dec, target);
-				for (int w = 0; w < 3000 && decoder_seekable_limit(dec) < target; w++) {
+				decoder_amp_seek_request(dec, target);
+				for (int w = 0; w < 3000 && (decoder_seekable_limit(dec) < target || decoder_amp_seek_pending(dec)); w++) {
 					usleep(10 * 1000);
 				}
 				int ok = decoder_seek_to_frame(dec, target);
 				decoder_amp_set_seek_target(dec, 0);
-				printf("  seek to %.2f s (frame %llu): ok=%d produced=%llu\n",
-					   (double)target / (double)rate, (unsigned long long)target, ok,
+				printf("  seek from %.3f s to %.2f s (frame %llu): ok=%d produced=%llu\n",
+					   (double)frames / (double)rate, (double)target / (double)rate,
+					   (unsigned long long)target, ok,
 					   (unsigned long long)decoder_seekable_limit(dec));
+				seeks_done++;
 				if (ok) {
 					frames = target;
 					last = frames;
+					seek_anchor = frames;
 				} else {
 					any_failed = true;
 				}

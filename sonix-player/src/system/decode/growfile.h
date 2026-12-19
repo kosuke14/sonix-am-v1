@@ -66,6 +66,10 @@ typedef struct growfile growfile_t;
 
 // Opens for reading. NULL if the file cannot be opened.
 growfile_t *growfile_open(const char *path);
+// Drops any stdio buffer cached from the old file contents and reopens the
+// same path. Needed when a producer rewrites/truncates a growing file in place
+// (Apple Music HLS seek jumps); fseek alone can reuse stale buffered bytes.
+bool growfile_reopen(growfile_t *g);
 void growfile_close(growfile_t *g);
 
 // Reads up to `bytes`. If the file is still growing and the bytes are not there

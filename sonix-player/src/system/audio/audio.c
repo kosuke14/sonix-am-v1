@@ -1099,7 +1099,9 @@ static bool pcm_is_bluetooth(snd_pcm_t *pcm) {
 // Do not raise bluealsa itself to FIFO: it runs several threads (manager,
 // transport and codec), and making all of them real-time let the encoder or
 // manager starve the UI and playback thread on this single core. The deep
-// bluealsa buffer absorbs normal scheduling jitter.
+// Raising only stock bluealsa's ba-a2dp-* codec threads to FIFO (see
+// bluetooth_promote_encoder_threads) gives the encoder its packet deadline
+// without promoting the manager/transport threads that froze the player.
 static bool playback_rt_priority;
 static bool playback_sched_chosen;
 static bool playback_sched_bluetooth;
@@ -1114,6 +1116,7 @@ static void playback_scheduling_update(bool bluetooth) {
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
 	if (bluetooth) {
+		bluetooth_promote_encoder_threads();
 		if (pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp) == 0) {
 			playback_rt_priority = false;
 			fprintf(stderr,
@@ -2093,6 +2096,7 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 
 	if (bluetooth) {
 		log_bluealsa_plugin();
+		bluetooth_promote_encoder_threads();
 	}
 
 	// What ALSA settled on, whichever way it was asked: with time-based sizing
@@ -2538,6 +2542,7 @@ static void bt_start_probe_note(snd_pcm_t *pcm, snd_pcm_sframes_t written, int r
 	if (state == SND_PCM_STATE_RUNNING) {
 		bt_start_said = true;
 		bt_start_flow_at = now + BT_START_FLOW_MS;
+		bluetooth_promote_encoder_threads();
 		// Asked again here so the line below reads an answer from after the
 		// stream started, not one from before the PCM was even open.
 		bluetooth_request_a2dp_streams();
@@ -4563,8 +4568,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			if (decoder_is_amp_file(dec)) {
 				// Apple Music's producer is paced to stay a few seconds ahead
 				// for Bluetooth stability. A seek beyond that window needs it to
-				// run flat out until the target record has been written.
-				decoder_amp_set_seek_target(dec, target_frame);
+				// run flat out until the target record has been written; a seek
+				// into a later HLS segment jumps there directly instead of
+				// downloading/decrypting every segment in between.
+				(void)decoder_amp_seek_request(dec, target_frame);
 			}
 
 			// The requested point may not have downloaded yet. Clamping the
@@ -4578,8 +4585,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// silent, and the wait giving up on any command (including another
 			// seek: the last touch always wins).
 			uint64_t reachable = decoder_seekable_limit(dec);
+			bool amp_file = decoder_is_amp_file(dec);
+			bool amp_pending = amp_file && decoder_amp_seek_pending(dec);
 			bool dropped_while_waiting = false;
-			if (reachable > 0 && target_frame > reachable && decoder_is_growing(dec)) {
+			if (amp_pending ||
+				(target_frame > reachable && (reachable > 0 || amp_file) && decoder_is_growing(dec))) {
 				fprintf(stderr, "audio[%ld]: the requested point has not downloaded yet: waiting for it\n", log_ms());
 				// Silence while waiting, when there is a stream to silence: a
 				// seek can arrive with the device handed back.
@@ -4604,11 +4614,12 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					if (leave) {
 						break; // the top of the loop handles it
 					}
-					if (!decoder_is_growing(dec)) {
+					amp_pending = decoder_is_amp_file(dec) && decoder_amp_seek_pending(dec);
+					if (!decoder_is_growing(dec) && !amp_pending) {
 						break; // finished (or died): go as far as possible
 					}
 					reachable = decoder_seekable_limit(dec);
-					if (reachable >= target_frame) {
+					if (reachable >= target_frame && !amp_pending) {
 						fprintf(stderr, "audio[%ld]: the requested point has downloaded, resuming from there\n", log_ms());
 						break;
 					}

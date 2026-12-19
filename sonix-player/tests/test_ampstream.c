@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -255,11 +256,135 @@ static void build_segment(fbuf_t *b, const uint8_t *plain20, const uint8_t *c1,
 	}
 }
 
+// A growing byte buffer for a multi-segment seek fixture: ten clear AAC
+// segments, large enough that startup priming and the paced window stop in the
+// first few segments rather than finishing the whole track before open.
+typedef struct {
+	uint8_t *buf;
+	size_t len;
+	size_t cap;
+} dbuf_t;
+
+static void dpush(dbuf_t *b, const void *data, size_t n) {
+	if (b->len + n > b->cap) {
+		size_t want = b->cap ? b->cap * 2 : 65536;
+		while (want < b->len + n) {
+			want *= 2;
+		}
+		b->buf = realloc(b->buf, want);
+		assert(b->buf);
+		b->cap = want;
+	}
+	memcpy(b->buf + b->len, data, n);
+	b->len += n;
+}
+static void du32(dbuf_t *b, uint32_t v) {
+	uint8_t t[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
+	dpush(b, t, 4);
+}
+static size_t dbox(dbuf_t *b, const char *type) {
+	size_t at = b->len;
+	du32(b, 0);
+	dpush(b, type, 4);
+	return at;
+}
+static void dbox_end(dbuf_t *b, size_t at) {
+	uint32_t sz = (uint32_t)(b->len - at);
+	b->buf[at] = (uint8_t)(sz >> 24);
+	b->buf[at + 1] = (uint8_t)(sz >> 16);
+	b->buf[at + 2] = (uint8_t)(sz >> 8);
+	b->buf[at + 3] = (uint8_t)sz;
+}
+
+#define JUMP_SEGS 10
+#define JUMP_AUS 129
+#define JUMP_PAYLOAD 2048
+#define JUMP_SEG_FRAMES ((uint64_t)JUMP_AUS * 1024)
+
+static fbuf_t g_init;
+static dbuf_t g_jseg[JUMP_SEGS];
+static size_t g_jseg_off[JUMP_SEGS];
+static size_t g_jseg_len[JUMP_SEGS];
+static dbuf_t g_jtrack;
+static char g_variant_custom[4096];
+static bool g_jtrack_enabled;
+static int g_jseg_hits[JUMP_SEGS];
+
+static void build_big_clear_segment(dbuf_t *b, int seg_id) {
+	uint8_t payload[JUMP_PAYLOAD];
+	memset(payload, (uint8_t)(0x30 + seg_id), sizeof(payload));
+	payload[1] = (uint8_t)(0x40 + seg_id);
+	size_t moof = dbox(b, "moof");
+	size_t mfhd = dbox(b, "mfhd");
+	du32(b, 0);
+	du32(b, 1);
+	dbox_end(b, mfhd);
+	size_t traf = dbox(b, "traf");
+	size_t tfhd = dbox(b, "tfhd");
+	du32(b, 0x000002); // sample_description_index follows
+	du32(b, 1);
+	du32(b, 1); // description 1 = index 0, plain
+	dbox_end(b, tfhd);
+	size_t trun = dbox(b, "trun");
+	du32(b, 0x000301); // data offset + duration + size
+	du32(b, JUMP_AUS);
+	size_t data_offset_at = b->len;
+	du32(b, 0);
+	for (int i = 0; i < JUMP_AUS; i++) {
+		du32(b, 1024);
+		du32(b, JUMP_PAYLOAD);
+	}
+	dbox_end(b, trun);
+	dbox_end(b, traf);
+	dbox_end(b, moof);
+	uint32_t data_offset = (uint32_t)(b->len + 8 - moof);
+	b->buf[data_offset_at] = (uint8_t)(data_offset >> 24);
+	b->buf[data_offset_at + 1] = (uint8_t)(data_offset >> 16);
+	b->buf[data_offset_at + 2] = (uint8_t)(data_offset >> 8);
+	b->buf[data_offset_at + 3] = (uint8_t)data_offset;
+	size_t mdat = dbox(b, "mdat");
+	for (int i = 0; i < JUMP_AUS; i++) {
+		dpush(b, payload, sizeof(payload));
+	}
+	dbox_end(b, mdat);
+}
+
+static void build_jump_fixtures(void) {
+	for (int i = 0; i < JUMP_SEGS; i++) {
+		build_big_clear_segment(&g_jseg[i], i);
+		g_jseg_len[i] = g_jseg[i].len;
+	}
+	// init at 0, then the segments. The server serves byte ranges from g_jtrack.
+	memset(&g_jtrack, 0, sizeof(g_jtrack));
+	dpush(&g_jtrack, g_init.buf, g_init.len);
+	size_t off = g_init.len;
+	for (int i = 0; i < JUMP_SEGS; i++) {
+		g_jseg_off[i] = off;
+		dpush(&g_jtrack, g_jseg[i].buf, g_jseg[i].len);
+		off += g_jseg[i].len;
+	}
+	double dur = (double)JUMP_SEG_FRAMES / 44100.0;
+	size_t used = (size_t)snprintf(g_variant_custom, sizeof(g_variant_custom),
+								   "#EXTM3U\n"
+								   "#EXT-X-VERSION:7\n"
+								   "#EXT-X-MAP:URI=\"jtrack.mp4\",BYTERANGE=\"%zu@0\"\n"
+								   "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/k1\","
+								   "KEYFORMAT=\"com.apple.streamingkeydelivery\"\n",
+								   g_init.len);
+	for (int i = 0; i < JUMP_SEGS; i++) {
+		int n = snprintf(g_variant_custom + used, sizeof(g_variant_custom) - used,
+						 "#EXTINF:%.9f,\n#EXT-X-BYTERANGE:%zu@%zu\njtrack.mp4\n", dur,
+						 g_jseg_len[i], g_jseg_off[i]);
+		assert(n > 0 && used + (size_t)n < sizeof(g_variant_custom));
+		used += (size_t)n;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // the fake wrapper HTTP daemon and the fake decrypt peer
 // ---------------------------------------------------------------------------
 
-static fbuf_t g_init, g_seg1, g_seg2;
+static fbuf_t g_seg1, g_seg2;
 static const char *g_master = "#EXTM3U\n"
 							  "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=256000,AUDIO=\"audio-stereo-256\"\n"
 							  "variant.m3u8\n";
@@ -369,13 +494,32 @@ static void *http_serve(void *arg) {
 		const uint8_t *bin = NULL;
 		size_t blen = 0;
 		int status = 200;
+		long rstart = -1, rend = -1;
+		const char *range = strstr(req, "Range: bytes=");
+		if (range) {
+			sscanf(range + 13, "%ld-%ld", &rstart, &rend);
+		}
 		if (strstr(req, "GET /playback?adam_id=4401234567 ")) {
 			text = "{\"songList\":[{\"songId\":\"4401234567\","
 				   "\"hls-playlist-url\":\"http://127.0.0.1:PLACEHOLDER/master.m3u8\"}]}";
 		} else if (strstr(req, "GET /master.m3u8 ")) {
 			text = g_master;
 		} else if (strstr(req, "GET /variant.m3u8 ")) {
-			text = g_variant;
+			text = (g_jtrack_enabled && g_variant_custom[0]) ? g_variant_custom : g_variant;
+		} else if (g_jtrack_enabled && strstr(req, "GET /jtrack.mp4 ")) {
+			if (rstart >= 0 && rend >= rstart && (size_t)(rend + 1) <= g_jtrack.len) {
+				for (int i = 0; i < JUMP_SEGS; i++) {
+					if ((size_t)rstart == g_jseg_off[i] &&
+						(size_t)(rend - rstart + 1) == g_jseg_len[i]) {
+						g_jseg_hits[i]++;
+					}
+				}
+				bin = g_jtrack.buf + rstart;
+				blen = (size_t)(rend - rstart + 1);
+				status = 206;
+			} else {
+				status = 404;
+			}
 		} else if (strstr(req, "GET /init.mp4 ")) {
 			bin = g_init.buf;
 			blen = g_init.len;
@@ -407,7 +551,8 @@ static void *http_serve(void *arg) {
 		int hn = snprintf(reply_head, sizeof(reply_head),
 						  "HTTP/1.1 %d %s\r\nContent-Type: application/octet-stream\r\n"
 						  "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-						  status, status == 200 ? "OK" : "Not Found", n);
+						  status, status == 200 ? "OK" : status == 206 ? "Partial Content" : "Not Found",
+						  n);
 		(void)!write(fd, reply_head, (size_t)hn);
 		if (bin) {
 			size_t sent = 0;
@@ -476,6 +621,7 @@ static bool amp_read_some(const char *path, size_t want) {
 }
 
 int main(void) {
+	signal(SIGPIPE, SIG_IGN);
 	// ---- the fixtures and the fakes ----
 	build_init(&g_init);
 	uint8_t d0[20], c1[36], c2[36], c3[36], c4[36];
@@ -505,6 +651,7 @@ int main(void) {
 	build_segment(&g_seg2, NULL, e3, e4);
 	assert(g_init.len < sizeof(g_init.buf));
 	assert(g_seg1.len < sizeof(g_seg1.buf));
+	build_jump_fixtures();
 
 	int http_port = 0;
 	int http_fd = listen_port(&http_port);
@@ -763,6 +910,65 @@ int main(void) {
 		assert(ampstream_metadata(station_paths[1], &still));
 		assert(strncmp(still.title, "Station ", 8) == 0);
 	}
+
+	// ---- far seek: jump straight to the target HLS segment ----
+	g_jtrack_enabled = true;
+	memset(g_jseg_hits, 0, sizeof(g_jseg_hits));
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *jb = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(jb);
+	ampstream_info_t jinfo;
+	ampstream_file_t *jf = NULL;
+	assert(ampstream_file_open(g_paths[0], &jinfo, &jf));
+	uint64_t target = 9 * JUMP_SEG_FRAMES + 10 * 1024;
+	assert(ampstream_file_request_seek(jf, target));
+	for (int w = 0; w < 1000 && (ampstream_file_seek_pending(jf) ||
+								  ampstream_file_produced_frames(jf) < target); w++) {
+		usleep(10 * 1000);
+	}
+	assert(!ampstream_file_seek_pending(jf));
+	assert(ampstream_file_produced_frames(jf) >= target);
+	for (int i = 3; i <= 8; i++) {
+		assert(g_jseg_hits[i] == 0);
+	}
+	assert(g_jseg_hits[9] > 0);
+	ampstream_seek_point_t jhint = {0, 0};
+	assert(ampstream_file_seek_hint(jf, target, &jhint));
+	assert(jhint.frame <= target && jhint.frame >= 9 * JUMP_SEG_FRAMES);
+	assert(ampstream_file_seek_payload(jf, 0));
+	uint8_t jframe[8];
+	assert(ampstream_file_read(jf, jframe, sizeof(jframe)) == sizeof(jframe));
+	assert(jframe[0] == 0xff && jframe[1] == 0xf1);
+	assert(jframe[7] == (uint8_t)(0x30 + 9));
+
+	// Backward into the region the forward jump skipped must jump back and
+	// become readable again.
+	int hit4 = g_jseg_hits[4];
+	uint64_t back = 4 * JUMP_SEG_FRAMES + 5 * 1024;
+	assert(ampstream_file_request_seek(jf, back));
+	for (int w = 0; w < 1000 && (ampstream_file_seek_pending(jf) ||
+								  ampstream_file_produced_frames(jf) < back); w++) {
+		usleep(10 * 1000);
+	}
+	assert(!ampstream_file_seek_pending(jf));
+	assert(ampstream_file_produced_frames(jf) >= back);
+	assert(g_jseg_hits[4] > hit4);
+	// The normal pacing window may read on into segment 5/6 after the jump,
+	// but the far skipped segments (3 and 7..8) stay untouched.
+	assert(g_jseg_hits[3] == 0);
+	assert(g_jseg_hits[7] == 0 && g_jseg_hits[8] == 0);
+	assert(ampstream_file_seek_hint(jf, back, &jhint));
+	assert(jhint.frame <= back && jhint.frame >= 4 * JUMP_SEG_FRAMES);
+	assert(ampstream_file_seek_payload(jf, 0));
+	assert(ampstream_file_read(jf, jframe, sizeof(jframe)) == sizeof(jframe));
+	assert(jframe[0] == 0xff && jframe[1] == 0xf1);
+	assert(jframe[7] == (uint8_t)(0x30 + 4));
+	ampstream_file_close(jf);
+	ampstream_release(jb);
+	g_jtrack_enabled = false;
+	g_variant_custom[0] = '\0';
+	fprintf(stderr, "far/backward HLS segment jump ok\n");
 
 	// ---- teardown ----
 	ampstream_reset();

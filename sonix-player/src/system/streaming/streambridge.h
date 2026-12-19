@@ -80,6 +80,9 @@ bool streambridge_start(streambridge_t *bridge, const char *url, bool prefetch);
 bool streambridge_start_source(streambridge_t *bridge, const streambridge_source_ops_t *ops,
 							   void *user, uint64_t content_length, bool prefetch);
 void streambridge_promote(streambridge_t *bridge);
+// Shuts the active socket down without canceling the source: used to wake the
+// producer from a weak-network read so it can jump to a new seek target.
+void streambridge_interrupt_io(streambridge_t *bridge);
 void streambridge_cancel(streambridge_t *bridge);
 void streambridge_state(streambridge_t *bridge, streambridge_state_t *out);
 // Waits (bounded) until this bridge's producer has finished its current

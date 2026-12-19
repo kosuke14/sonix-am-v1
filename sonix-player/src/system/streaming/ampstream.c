@@ -80,6 +80,11 @@ __attribute__((weak)) const char *storage_sd_root(void);
 // cache, so the Bluetooth playback thread never has to wait on an SD read,
 // and the CPU/network work is spread across the track instead of one burst.
 #define AMP_PACE_SECONDS 7.0
+// When a segment fetch itself takes a large share of that segment's playing
+// time (weak Wi-Fi), widen the read-ahead window toward this many seconds,
+// still bounded by the same 5 MB file tail cap. This changes only how much of
+// the local growfile is kept unread (page cache), never anonymous heap.
+#define AMP_PACE_SLOW_SECONDS 12.0
 #define AMP_PACE_MIN (512L * 1024L)
 #define AMP_PACE_MAX (5L * 1024 * 1024)
 // Seek checkpoints: one entry every so many access units. Walking at most 31
@@ -116,6 +121,23 @@ static int slot_seek_count[2];
 static int slot_seek_cap[2];
 static uint64_t slot_produced_frame[2];
 static uint64_t slot_seek_target[2];
+// Seek-restart bookkeeping. A far forward seek (or a backward seek into a part
+// of the track already skipped) tells the active producer to jump straight to
+// the HLS segment containing the target instead of downloading every segment
+// in between. The producer publishes the new file's base frame so decoder seek
+// checkpoints and produced-frame headroom remain absolute track positions.
+static uint64_t slot_base_frame[2];
+static int slot_cur_seg[2];
+static int slot_meta_rate[2];
+static uint64_t slot_seek_margin[2];
+static double *slot_seg_start[2];
+static int slot_seg_count[2];
+static unsigned slot_jump_epoch[2];
+static unsigned slot_jump_acked[2];
+static uint64_t slot_jump_target[2];
+static unsigned slot_source_token[2];
+static unsigned slot_file_epoch[2];
+static unsigned next_source_token;
 
 // ---------------------------------------------------------------------------
 // the source state: everything one start of one track owns
@@ -132,9 +154,15 @@ typedef struct {
 	long file_pos;
 	long flushed_pos;
 	long started_ms;
+	long total_est;
 	double bytes_per_sec;
 	size_t pace_bytes;
 	bool file_finished;
+	bool has_start_seek;
+	uint64_t start_seek_frame;
+	unsigned start_seek_epoch;
+	unsigned source_token;
+	streambridge_t *bridge;
 	uint64_t timeline_ticks; // sum of emitted sample durations (mdhd units)
 	uint64_t written_ticks;  // timeline_ticks covered by bytes already written
 	uint32_t index_seen;     // access units passed; checkpoint every stride
@@ -362,7 +390,158 @@ static uint64_t amp_ticks_to_frames(const ampfp4_init_t *init, uint64_t ticks) {
 	return (ticks * (uint64_t)rate + (uint64_t)ts / 2) / (uint64_t)ts;
 }
 
-static void amp_index_clear_locked(int slot) {
+// Cumulative EXTINF times, in seconds, for every segment of a playlist. These
+// are all an HLS client has for locating a seek target without fetching the
+// segments in between; the producer verifies the computed start never lands
+// after the requested frame and steps back one segment when rounding says so.
+static double *amp_build_seg_starts(const amphls_playlist_t *list, int *count_out) {
+	if (count_out) {
+		*count_out = 0;
+	}
+	if (!list || list->count <= 0) {
+		return NULL;
+	}
+	double *starts = malloc((size_t)list->count * sizeof(*starts));
+	if (!starts) {
+		return NULL;
+	}
+	double acc = 0.0;
+	for (int i = 0; i < list->count; i++) {
+		starts[i] = acc;
+		double dur = list->segments[i].duration;
+		if (dur > 0.0) {
+			acc += dur;
+		}
+	}
+	if (count_out) {
+		*count_out = list->count;
+	}
+	return starts;
+}
+
+static int amp_segment_for_frame(const amphls_playlist_t *list, int rate, uint64_t frame,
+								 double *start_out) {
+	if (!list || list->count <= 0 || rate <= 0) {
+		return -1;
+	}
+	double t = (double)frame / (double)rate;
+	double acc = 0.0, chosen = 0.0;
+	int seg = 0;
+	for (int i = 0; i < list->count; i++) {
+		if (acc <= t + 1e-9) {
+			seg = i;
+			chosen = acc;
+		} else {
+			break;
+		}
+		double dur = list->segments[i].duration;
+		if (dur > 0.0) {
+			acc += dur;
+		}
+	}
+	if (start_out) {
+		*start_out = chosen;
+	}
+	return seg;
+}
+
+// How far before the requested frame the producer starts decoding when it
+// jumps to another HLS segment. Audio codecs need a little decoded history for
+// their overlap/filter state (and E-AC-3 its run-up frames), so a target just
+// inside a new segment starts in the previous segment instead of at the very
+// first access unit with a cold decoder.
+static double amp_seek_margin_seconds(const ampfp4_init_t *init) {
+	if (!init) {
+		return 0.0;
+	}
+	if (init->is_ec3) {
+		return 0.60;
+	}
+	if (init->is_alac) {
+		return 0.05;
+	}
+	return 0.10;
+}
+
+// PCM frames in one nominal access unit, used to snap an EXTINF-derived
+// segment start back onto the codec's real frame grid. EXTINF carries only a
+// few decimals of a second, so summing it to a far segment can land one frame
+// either side of the actual segment boundary; a seek from that off-by-one base
+// would shift every decoded sample by one speaker sample.
+static int amp_nominal_frame_samples(const ampfp4_init_t *init) {
+	if (!init) {
+		return 0;
+	}
+	if (init->is_alac) {
+		if (init->alac_cookie_len >= 4) {
+			const unsigned char *c = init->alac_cookie;
+			int per = (c[0] << 24) | (c[1] << 16) | (c[2] << 8) | c[3];
+			if (per > 0) {
+				return per;
+			}
+		}
+		return 0;
+	}
+	if (init->is_ec3) {
+		return 1536; // AC-3 / E-AC-3 frame duration
+	}
+	int rate = init->sample_rate > 0 ? init->sample_rate : init->base_rate;
+	int base = init->base_rate > 0 ? init->base_rate : rate;
+	if (rate > 0 && base > 0 && rate != base) {
+		// HE-AAC doubles the output rate; one access unit spans 2048 output frames.
+		return (int)((1024LL * rate + base / 2) / base);
+	}
+	return 1024;
+}
+
+static bool amp_jump_base_for_target(const amphls_playlist_t *list, const ampfp4_init_t *init,
+									 uint64_t target, int *seg_out, uint64_t *ticks_out,
+									 uint64_t *frame_out) {
+	int rate = init && init->sample_rate > 0 ? init->sample_rate : (init ? init->base_rate : 0);
+	if (!list || !init || list->count <= 0 || rate <= 0) {
+		return false;
+	}
+	int ts = init->timescale > 0 ? init->timescale : rate;
+	double margin = amp_seek_margin_seconds(init);
+	uint64_t margin_frames = (uint64_t)(margin * (double)rate + 0.5);
+	uint64_t lookup = target > margin_frames ? target - margin_frames : 0;
+	double start = 0.0;
+	int seg = amp_segment_for_frame(list, rate, lookup, &start);
+	if (seg < 0) {
+		return false;
+	}
+	int per = amp_nominal_frame_samples(init);
+	for (;;) {
+		uint64_t ticks = start > 0.0 ? (uint64_t)(start * (double)ts + 0.5) : 0;
+		uint64_t frame = amp_ticks_to_frames(init, ticks);
+		if (per > 0 && start > 0.0) {
+			frame = ((frame + (uint64_t)per / 2) / (uint64_t)per) * (uint64_t)per;
+			ticks = (frame * (uint64_t)ts + (uint64_t)rate / 2) / (uint64_t)rate;
+		}
+		if (frame <= target || seg <= 0) {
+			if (seg_out) {
+				*seg_out = seg;
+			}
+			if (ticks_out) {
+				*ticks_out = ticks;
+			}
+			if (frame_out) {
+				*frame_out = frame;
+			}
+			return true;
+		}
+		seg--;
+		start = 0.0;
+		for (int i = 0; i < seg; i++) {
+			double dur = list->segments[i].duration;
+			if (dur > 0.0) {
+				start += dur;
+			}
+		}
+	}
+}
+
+static void amp_points_clear_locked(int slot) {
 	if (slot < 0 || slot >= 2) {
 		return;
 	}
@@ -370,8 +549,42 @@ static void amp_index_clear_locked(int slot) {
 	slot_seek_points[slot] = NULL;
 	slot_seek_count[slot] = 0;
 	slot_seek_cap[slot] = 0;
+}
+
+static void amp_index_clear_locked(int slot) {
+	if (slot < 0 || slot >= 2) {
+		return;
+	}
+	amp_points_clear_locked(slot);
 	slot_produced_frame[slot] = 0;
 	slot_seek_target[slot] = 0;
+}
+
+static void amp_slot_meta_reset_locked(int slot) {
+	if (slot < 0 || slot >= 2) {
+		return;
+	}
+	amp_index_clear_locked(slot);
+	free(slot_seg_start[slot]);
+	slot_seg_start[slot] = NULL;
+	slot_seg_count[slot] = 0;
+	slot_base_frame[slot] = 0;
+	slot_cur_seg[slot] = 0;
+	slot_meta_rate[slot] = 0;
+	slot_seek_margin[slot] = 0;
+	slot_jump_epoch[slot] = 0;
+	slot_jump_acked[slot] = 0;
+	slot_jump_target[slot] = 0;
+	slot_source_token[slot] = 0;
+	slot_file_epoch[slot] = 0;
+}
+
+static unsigned amp_next_source_token(void) {
+	unsigned token = __atomic_add_fetch(&next_source_token, 1, __ATOMIC_RELAXED);
+	if (!token) {
+		token = __atomic_add_fetch(&next_source_token, 1, __ATOMIC_RELAXED);
+	}
+	return token;
 }
 
 static void amp_index_append_locked(int slot, uint64_t frame, long offset) {
@@ -543,6 +756,7 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 // the player silently step a selected Lossless/Hi-Res track down to AAC.
 // Media segments themselves are fetched to a card file and mapped read-only,
 // so this bounds the container, not anonymous heap.
+static long amp_now_ms(void);
 static size_t pick_budget(void) { return AMP_SCRATCH_BUDGET; }
 size_t ampstream_pick_budget(void) { return pick_budget(); }
 
@@ -657,6 +871,11 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 		return false;
 	}
 	const amphls_segment_t *seg = &st->list.segments[st->seg_next];
+	if (st->slot_index >= 0 && st->slot_index < 2) {
+		pthread_mutex_lock(&info_lock);
+		slot_cur_seg[st->slot_index] = st->seg_next;
+		pthread_mutex_unlock(&info_lock);
+	}
 	scratch_release(st);
 	if (seg->has_range && seg->range_length > AMP_FRAGMENT_MAX) {
 		snprintf(error, error_size, "amp_fragment_too_large");
@@ -664,6 +883,7 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 	}
 	size_t cap = seg->has_range ? (size_t)seg->range_length : AMP_FRAGMENT_MAX;
 	size_t len = 0;
+	long fetch_t0 = amp_now_ms();
 	if (cap <= AMP_RAM_SEGMENT_MAX) {
 		uint8_t *buf = malloc(cap + 1);
 		if (!buf) {
@@ -724,6 +944,23 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 	st->frag = frag; // the previous fragment was freed before this fetch
 	st->frag_index = 0;
 	snprintf(st->seg_key, sizeof(st->seg_key), "%s", key);
+	long fetch_ms = amp_now_ms() - fetch_t0;
+	if (seg->duration > 0.0 && st->bytes_per_sec > 0.0 && fetch_ms > 300 &&
+		(double)fetch_ms > seg->duration * 350.0) {
+		double ahead = st->bytes_per_sec * AMP_PACE_SLOW_SECONDS;
+		if (ahead > (double)AMP_PACE_MAX) {
+			ahead = (double)AMP_PACE_MAX;
+		}
+		if (ahead < (double)AMP_PACE_MIN) {
+			ahead = (double)AMP_PACE_MIN;
+		}
+		if ((size_t)ahead > st->pace_bytes) {
+			st->pace_bytes = (size_t)ahead;
+			fprintf(stderr,
+					"ampstream: slow segment fetch (%ld ms for %.1f s) -> read-ahead %ld KB\n",
+					fetch_ms, seg->duration, (long)(st->pace_bytes / 1024));
+		}
+	}
 	st->seg_next++;
 	return true;
 }
@@ -825,7 +1062,6 @@ static bool amp_file_parse_header(const uint8_t *h, ampstream_info_t *out) {
 }
 
 static bool amp_dir_ensure(const char *path);
-static long amp_now_ms(void);
 
 // Cache root: the card when one is mounted, then the writable data partition,
 // then /tmp for host tests. The directory is created lazily.
@@ -1004,6 +1240,18 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		snprintf(error, error_size, "canceled");
 		return false;
 	}
+	int start_seg = 0;
+	uint64_t start_ticks = 0, start_frame = 0;
+	if (st->has_start_seek) {
+		if (amp_jump_base_for_target(&st->list, &st->init, st->start_seek_frame, &start_seg,
+									 &start_ticks, &start_frame)) {
+			st->seg_next = start_seg;
+			st->timeline_ticks = start_ticks;
+			st->written_ticks = start_ticks;
+			st->index_seen = 0;
+		}
+		st->has_start_seek = false;
+	}
 	// Open the local growing file before publishing the codec: the decoder
 	// waits on slot_file_ready and then reads this exact header/framing.
 	st->out = fopen(st->file_path, "wb");
@@ -1042,6 +1290,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (have_est) {
 		total_est = (long)est;
 	}
+	st->total_est = total_est;
 	st->pace_bytes = (size_t)AMP_PACE_MAX;
 	st->started_ms = amp_now_ms();
 	if (have_est && st->list.total_duration > 0.5 && total_est > AMP_FILE_HEADER_SIZE) {
@@ -1061,6 +1310,8 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	// Publish the codec and file readiness together: the decoder asks here
 	// once the producer has opened the stream and written its header.
 	if (st->slot_index >= 0 && st->slot_index < 2) {
+		int seg_count = 0;
+		double *seg_starts = amp_build_seg_starts(&st->list, &seg_count);
 		pthread_mutex_lock(&info_lock);
 		ampstream_info_t *info = &slot_info[st->slot_index];
 		memset(info, 0, sizeof(*info));
@@ -1076,9 +1327,26 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 			const unsigned char *c = st->init.alac_cookie;
 			info->frame_samples = (c[0] << 24) | (c[1] << 16) | (c[2] << 8) | c[3];
 		}
+		amp_points_clear_locked(st->slot_index);
+		slot_produced_frame[st->slot_index] = 0;
+		slot_base_frame[st->slot_index] = start_frame;
+		slot_cur_seg[st->slot_index] = start_seg;
+		slot_meta_rate[st->slot_index] =
+			st->init.sample_rate > 0 ? st->init.sample_rate : st->init.base_rate;
+		slot_seek_margin[st->slot_index] =
+			(uint64_t)(amp_seek_margin_seconds(&st->init) *
+					   (double)(slot_meta_rate[st->slot_index] > 0 ? slot_meta_rate[st->slot_index] : 1) + 0.5);
+		free(slot_seg_start[st->slot_index]);
+		slot_seg_start[st->slot_index] = seg_starts;
+		slot_seg_count[st->slot_index] = seg_count;
+		slot_file_epoch[st->slot_index]++;
+		if (st->start_seek_epoch && slot_source_token[st->slot_index] == st->source_token) {
+			slot_jump_acked[st->slot_index] = st->start_seek_epoch;
+		}
 		slot_info_ready[st->slot_index] = true;
 		slot_file_ready[st->slot_index] = true;
 		pthread_mutex_unlock(&info_lock);
+		st->start_seek_epoch = 0;
 	}
 
 	// The playlists and init segment have been parsed; their text buffer is
@@ -1125,12 +1393,143 @@ static long amp_now_ms(void) {
 	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
+static bool amp_jump_pending(amp_source_t *st) {
+	if (!st || st->slot_index < 0 || st->slot_index >= 2) {
+		return false;
+	}
+	pthread_mutex_lock(&info_lock);
+	bool pending = slot_jump_epoch[st->slot_index] != slot_jump_acked[st->slot_index];
+	pthread_mutex_unlock(&info_lock);
+	return pending;
+}
+
+static bool amp_jump_peek(amp_source_t *st, uint64_t *target, unsigned *epoch) {
+	if (!st || st->slot_index < 0 || st->slot_index >= 2) {
+		return false;
+	}
+	pthread_mutex_lock(&info_lock);
+	bool pending = slot_jump_epoch[st->slot_index] != slot_jump_acked[st->slot_index];
+	if (pending) {
+		if (target) {
+			*target = slot_jump_target[st->slot_index];
+		}
+		if (epoch) {
+			*epoch = slot_jump_epoch[st->slot_index];
+		}
+	}
+	pthread_mutex_unlock(&info_lock);
+	return pending;
+}
+
+static void amp_jump_ack(amp_source_t *st, unsigned epoch) {
+	if (!st || st->slot_index < 0 || st->slot_index >= 2) {
+		return;
+	}
+	pthread_mutex_lock(&info_lock);
+	slot_jump_acked[st->slot_index] = epoch;
+	pthread_mutex_unlock(&info_lock);
+}
+
+// Jumps the producer to the HLS segment containing the requested frame. The
+// old local file contents are replaced only after the target segment has been
+// fetched and parsed, so a failed fetch leaves the previous position intact for
+// the audio thread to fall back to. Runs only on the producer thread.
+static int amp_source_do_jump(amp_source_t *st, streambridge_source_t *src, char *error,
+							  size_t error_size) {
+	if (!st || st->slot_index < 0 || st->slot_index >= 2) {
+		return 0;
+	}
+	int slot = st->slot_index;
+	for (;;) {
+		uint64_t target = 0;
+		unsigned epoch = 0;
+		if (!amp_jump_peek(st, &target, &epoch)) {
+			return 1;
+		}
+		if (src->stale(src)) {
+			snprintf(error, error_size, "canceled");
+			return -1;
+		}
+		int seg = 0;
+		uint64_t base_ticks = 0, base_frame = 0;
+		if (!amp_jump_base_for_target(&st->list, &st->init, target, &seg, &base_ticks,
+									  &base_frame)) {
+			amp_jump_ack(st, epoch);
+			return 1;
+		}
+		ampfp4_free_fragment(&st->frag);
+		memset(&st->frag, 0, sizeof(st->frag));
+		st->frag_index = 0;
+		scratch_release(st);
+		st->batch.count = 0;
+		st->batch.out_bytes = 0;
+		st->concat_used = 0;
+		st->emit_len = 0;
+		st->seg_next = seg;
+		if (!fetch_segment(st, src, error, error_size)) {
+			uint64_t newer_target = 0;
+			unsigned newer_epoch = 0;
+			if (!src->stale(src) && amp_jump_peek(st, &newer_target, &newer_epoch) &&
+				newer_epoch != epoch) {
+				continue; // interrupted by a newer seek: last touch wins
+			}
+			amp_jump_ack(st, epoch);
+			return -1;
+		}
+		if (!st->out || fflush(st->out) != 0 || fseek(st->out, 0, SEEK_SET) != 0 ||
+			ftruncate(fileno(st->out), AMP_FILE_HEADER_SIZE) != 0) {
+			snprintf(error, error_size, "amp_disk_write_failed");
+			amp_jump_ack(st, epoch);
+			return -1;
+		}
+		uint8_t header[AMP_FILE_HEADER_SIZE];
+		amp_file_header(header, &st->init);
+		if (fwrite(header, 1, sizeof(header), st->out) != sizeof(header) ||
+			fflush(st->out) != 0) {
+			snprintf(error, error_size, "amp_disk_write_failed");
+			amp_jump_ack(st, epoch);
+			return -1;
+		}
+		st->file_pos = AMP_FILE_HEADER_SIZE;
+		st->flushed_pos = st->file_pos;
+		st->timeline_ticks = base_ticks;
+		st->written_ticks = base_ticks;
+		st->index_seen = 0;
+		st->file_finished = false;
+		__atomic_store_n(&slot_consumed[slot], 0, __ATOMIC_RELAXED);
+		growfile_announce(st->file_path, st->total_est);
+		growfile_progress(st->file_path, st->file_pos);
+		pthread_mutex_lock(&info_lock);
+		if (slot_source_token[slot] == st->source_token) {
+			amp_points_clear_locked(slot);
+			slot_produced_frame[slot] = 0;
+			slot_base_frame[slot] = base_frame;
+			slot_cur_seg[slot] = seg;
+			slot_jump_acked[slot] = epoch;
+			slot_file_epoch[slot]++;
+			if (!slot_seek_target[slot]) {
+				slot_seek_target[slot] = target;
+			}
+		}
+		pthread_mutex_unlock(&info_lock);
+		int rate = st->init.sample_rate > 0 ? st->init.sample_rate : st->init.base_rate;
+		fprintf(stderr,
+				"ampstream: jumped to segment %d at %.2f s (frame %llu, target %llu)\n", seg,
+				rate > 0 ? (double)base_frame / (double)rate : 0.0,
+				(unsigned long long)base_frame, (unsigned long long)target);
+		return 1;
+	}
+}
+
 // Keep the unread tail of the local file small enough to stay in the page
 // cache, so the audio thread reads RAM rather than waiting on the SD card.
 // Called on the producer thread; sleeps between 50 ms cancellation checks.
 static bool producer_pace(amp_source_t *st, streambridge_source_t *src, char *error,
 						  size_t error_size) {
 	if (!st->pace_bytes || st->slot_index < 0 || st->slot_index >= 2) {
+		return true;
+	}
+	if (amp_jump_pending(st)) {
 		return true;
 	}
 	long produced_now = st->file_pos - AMP_FILE_HEADER_SIZE;
@@ -1163,6 +1562,9 @@ static bool producer_pace(amp_source_t *st, streambridge_source_t *src, char *er
 				snprintf(error, error_size, "canceled");
 				return false;
 			}
+			if (amp_jump_pending(st)) {
+				return true;
+			}
 			usleep(50 * 1000);
 			return true;
 		}
@@ -1186,6 +1588,9 @@ static bool producer_pace(amp_source_t *st, streambridge_source_t *src, char *er
 			snprintf(error, error_size, "canceled");
 			return false;
 		}
+		if (amp_jump_pending(st)) {
+			return true;
+		}
 		usleep(50 * 1000);
 		consumed = __atomic_load_n(&slot_consumed[st->slot_index], __ATOMIC_RELAXED);
 	}
@@ -1206,8 +1611,20 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 			snprintf(error, error_size, "canceled");
 			return -1;
 		}
+		if (amp_jump_pending(st)) {
+			int jr = amp_source_do_jump(st, src, error, error_size);
+			if (jr < 0) {
+				return -1;
+			}
+			if (jr > 0) {
+				continue;
+			}
+		}
 		if (!producer_pace(st, src, error, error_size)) {
 			return -1;
+		}
+		if (amp_jump_pending(st)) {
+			continue;
 		}
 		if (st->emit_len) {
 			if (!st->out || fwrite(st->emit, 1, st->emit_len, st->out) != st->emit_len) {
@@ -1228,9 +1645,27 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 		}
 		int r = produce_step(st, src, error, error_size);
 		if (r < 0) {
+			// A seek jump shuts the active socket to unblock a weak-Wi-Fi
+			// read. That shows up as a fetch/key error; jump instead of
+			// failing the track when a jump is pending.
+			if (!src->stale(src) && amp_jump_pending(st)) {
+				int jr = amp_source_do_jump(st, src, error, error_size);
+				if (jr >= 0) {
+					continue;
+				}
+			}
 			return -1;
 		}
 		if (r == 0) {
+			if (amp_jump_pending(st)) {
+				int jr = amp_source_do_jump(st, src, error, error_size);
+				if (jr < 0) {
+					return -1;
+				}
+				if (jr > 0) {
+					continue;
+				}
+			}
 			if (!amp_flush_visible(st, error, error_size)) {
 				return -1;
 			}
@@ -1241,10 +1676,35 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 	}
 }
 
+static void amp_restart_from_close(amp_source_t *old, uint64_t target, unsigned epoch);
+
 static void amp_source_close(streambridge_source_t *src) {
 	amp_source_t *st = src->user;
 	if (!st) {
 		return;
+	}
+	bool retry_jump = false;
+	uint64_t retry_target = 0;
+	unsigned retry_epoch = 0;
+	if (st->source_token && st->slot_index >= 0 && st->slot_index < 2) {
+		pthread_mutex_lock(&info_lock);
+		if (slot_source_token[st->slot_index] == st->source_token) {
+			unsigned epoch = slot_jump_epoch[st->slot_index];
+			if (epoch == slot_jump_acked[st->slot_index]) {
+				// no pending jump
+			} else if (st->start_seek_epoch) {
+				// A source started specifically for a seek also failed before
+				// opening; stop waiting instead of retrying forever.
+				slot_jump_acked[st->slot_index] = epoch;
+			} else {
+				// The request raced with EOF/failure and this source did not
+				// service it. Hand the pending jump to a fresh source below.
+				retry_jump = true;
+				retry_target = slot_jump_target[st->slot_index];
+				retry_epoch = epoch;
+			}
+		}
+		pthread_mutex_unlock(&info_lock);
 	}
 	if (st->out) {
 		fflush(st->out);
@@ -1267,12 +1727,60 @@ static void amp_source_close(streambridge_source_t *src) {
 	free(st->text);
 	free(st->concat);
 	free(st->emit);
+	if (retry_jump) {
+		amp_restart_from_close(st, retry_target, retry_epoch);
+	}
 	memset(st, 0, sizeof(*st)); // no keys or tokens linger on the heap
 	free(st);
 }
 
 static const streambridge_source_ops_t amp_source_ops = {
 	.open = amp_source_open, .read = amp_source_read, .close = amp_source_close};
+
+// Starts a fresh source for a pending seek jump after the previous source
+// closed at EOF/failure before it could service the request. The new source
+// opens at the target segment and acknowledges the epoch once its header and
+// metadata are published; if it fails to open, its close acknowledges instead.
+static void amp_restart_from_close(amp_source_t *old, uint64_t target, unsigned epoch) {
+	if (!old || !old->bridge || old->slot_index < 0 || old->slot_index >= 2) {
+		return;
+	}
+	int slot = old->slot_index;
+	amp_source_t *st = calloc(1, sizeof(*st));
+	if (!st) {
+		pthread_mutex_lock(&info_lock);
+		if (slot_jump_epoch[slot] == epoch) {
+			slot_jump_acked[slot] = epoch;
+		}
+		pthread_mutex_unlock(&info_lock);
+		return;
+	}
+	st->slot_index = slot;
+	st->bridge = old->bridge;
+	snprintf(st->file_path, sizeof(st->file_path), "%s", old->file_path);
+	snprintf(st->adam_id, sizeof(st->adam_id), "%s", old->adam_id);
+	st->has_start_seek = true;
+	st->start_seek_frame = target;
+	st->start_seek_epoch = epoch;
+	st->source_token = amp_next_source_token();
+	pthread_mutex_lock(&info_lock);
+	bool owner = slot_source_token[slot] == old->source_token && slot_jump_epoch[slot] == epoch;
+	if (owner) {
+		slot_source_token[slot] = st->source_token;
+	}
+	pthread_mutex_unlock(&info_lock);
+	if (!owner || !streambridge_start_source(old->bridge, &amp_source_ops, st, 0, false)) {
+		pthread_mutex_lock(&info_lock);
+		if (owner && slot_source_token[slot] == st->source_token) {
+			slot_source_token[slot] = 0;
+			if (slot_jump_epoch[slot] == epoch) {
+				slot_jump_acked[slot] = epoch;
+			}
+		}
+		pthread_mutex_unlock(&info_lock);
+		free(st);
+	}
+}
 
 // ---------------------------------------------------------------------------
 // slots and queue: the subsonicstream shape, with .aac names
@@ -1347,7 +1855,7 @@ static void clear_slot_locked(int i) {
 	slot_file_ready[i] = false;
 	slot_info_ready[i] = false;
 	memset(&slot_info[i], 0, sizeof(slot_info[i]));
-	amp_index_clear_locked(i);
+	amp_slot_meta_reset_locked(i);
 	pthread_mutex_unlock(&info_lock);
 	slots[i].path[0] = '\0';
 	__atomic_store_n(&slot_consumed[i], 0, __ATOMIC_RELAXED);
@@ -1576,17 +2084,23 @@ static int choose_slot(const char *path, bool prefetch) {
 	}
 	__atomic_store_n(&slot_consumed[free_slot], 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&slot_prefetching[free_slot], prefetch ? 1 : 0, __ATOMIC_RELAXED);
+	st->source_token = amp_next_source_token();
+	st->bridge = slots[free_slot].bridge;
 	pthread_mutex_lock(&info_lock);
 	slot_info_ready[free_slot] = false;
 	slot_file_ready[free_slot] = false;
 	memset(&slot_info[free_slot], 0, sizeof(slot_info[free_slot]));
 	snprintf(slot_file_path[free_slot], sizeof(slot_file_path[free_slot]), "%s", st->file_path);
-	amp_index_clear_locked(free_slot);
+	amp_slot_meta_reset_locked(free_slot);
+	slot_source_token[free_slot] = st->source_token;
 	pthread_mutex_unlock(&info_lock);
 	snprintf(st->adam_id, sizeof(st->adam_id), "%.31s", song_play_id(&queue[index].song));
 	if (!streambridge_start_source(slots[free_slot].bridge, &amp_source_ops, st, 0, prefetch)) {
 		pthread_mutex_lock(&info_lock);
 		slot_file_path[free_slot][0] = '\0';
+		if (slot_source_token[free_slot] == st->source_token) {
+			slot_source_token[free_slot] = 0;
+		}
 		pthread_mutex_unlock(&info_lock);
 		free(st);
 		snprintf(last_error, sizeof(last_error), "amp_stream_failed");
@@ -1800,6 +2314,8 @@ bool ampstream_info(const char *path, ampstream_info_t *out) {
 struct ampstream_file {
 	growfile_t *g;
 	int slot;
+	streambridge_t *bridge;
+	unsigned file_epoch;
 	char amp_path[AMP_PATH_MAX];
 	char file_path[512];
 };
@@ -1833,6 +2349,7 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 	memset(out, 0, sizeof(*out));
 	char file_path[512] = "";
 	int slot_index = -1;
+	streambridge_t *slot_bridge = NULL;
 	int waited = 0;
 	for (;;) {
 		bool have_slot = false, ready = false;
@@ -1841,6 +2358,7 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 			if (slots[i].path[0] && strcmp(slots[i].path, path) == 0) {
 				have_slot = true;
 				slot_index = i;
+				slot_bridge = slots[i].bridge;
 				pthread_mutex_lock(&info_lock);
 				ready = slot_file_ready[i] && slot_file_path[i][0];
 				if (ready) {
@@ -1876,6 +2394,12 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 		!amp_file_parse_header(header, out)) {
 		growfile_close(g);
 		return false;
+	}
+	unsigned opened_epoch = 0;
+	if (slot_index >= 0 && slot_index < 2) {
+		pthread_mutex_lock(&info_lock);
+		opened_epoch = slot_file_epoch[slot_index];
+		pthread_mutex_unlock(&info_lock);
 	}
 
 	// Prime on the first audio bytes (or the end of a short/failed track)
@@ -1920,6 +2444,8 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 	}
 	f->g = g;
 	f->slot = slot_index;
+	f->bridge = slot_bridge;
+	f->file_epoch = opened_epoch;
 	snprintf(f->amp_path, sizeof(f->amp_path), "%s", path);
 	snprintf(f->file_path, sizeof(f->file_path), "%s", file_path);
 	*file = f;
@@ -2003,10 +2529,28 @@ uint64_t ampstream_file_produced_frames(const ampstream_file_t *file) {
 	return frames;
 }
 
+static bool ampstream_file_sync_epoch(ampstream_file_t *file) {
+	if (!file || file->slot < 0 || file->slot >= 2) {
+		return true;
+	}
+	pthread_mutex_lock(&info_lock);
+	unsigned epoch = slot_file_epoch[file->slot];
+	pthread_mutex_unlock(&info_lock);
+	if (epoch == file->file_epoch) {
+		return true;
+	}
+	if (!growfile_reopen(file->g)) {
+		return false;
+	}
+	file->file_epoch = epoch;
+	return true;
+}
+
 bool ampstream_file_seek_hint(ampstream_file_t *file, uint64_t frame, ampstream_seek_point_t *out) {
 	if (!file || !out || file->slot < 0 || file->slot >= 2) {
 		return false;
 	}
+	(void)ampstream_file_sync_epoch(file);
 	bool found = false;
 	ampstream_seek_point_t best = {0, 0};
 	pthread_mutex_lock(&info_lock);
@@ -2047,6 +2591,9 @@ bool ampstream_file_seek_payload(ampstream_file_t *file, long offset) {
 	if (!file || !file->g || offset < 0) {
 		return false;
 	}
+	if (!ampstream_file_sync_epoch(file)) {
+		return false;
+	}
 	if (!growfile_seek(file->g, offset + AMP_FILE_HEADER_SIZE, 0)) {
 		return false;
 	}
@@ -2063,6 +2610,117 @@ void ampstream_file_set_seek_target(ampstream_file_t *file, uint64_t frame) {
 	pthread_mutex_lock(&info_lock);
 	slot_seek_target[file->slot] = frame;
 	pthread_mutex_unlock(&info_lock);
+}
+
+bool ampstream_file_seek_pending(const ampstream_file_t *file) {
+	if (!file || file->slot < 0 || file->slot >= 2) {
+		return false;
+	}
+	pthread_mutex_lock(&info_lock);
+	bool pending = slot_jump_epoch[file->slot] != slot_jump_acked[file->slot];
+	pthread_mutex_unlock(&info_lock);
+	return pending;
+}
+
+// Starts a seek the way the audio thread needs: sets the pacing target and,
+// for a target outside the local file's current range (or in a later segment
+// than the producer has reached), asks the producer to jump straight to the
+// target's HLS segment. Returns true when a jump/restart is pending; the caller
+// must wait until ampstream_file_seek_pending() clears and the produced frame
+// count reaches the target before computing a seek hint.
+bool ampstream_file_request_seek(ampstream_file_t *file, uint64_t frame) {
+	if (!file || file->slot < 0 || file->slot >= 2) {
+		return false;
+	}
+	int slot = file->slot;
+	bool jump = false;
+	pthread_mutex_lock(&info_lock);
+	if (slot_seg_start[slot] && slot_seg_count[slot] > 0 && slot_meta_rate[slot] > 0) {
+		uint64_t lookup = frame > slot_seek_margin[slot] ? frame - slot_seek_margin[slot] : 0;
+		double t = (double)lookup / (double)slot_meta_rate[slot];
+		int target_seg = 0;
+		for (int i = 1; i < slot_seg_count[slot]; i++) {
+			if (slot_seg_start[slot][i] <= t + 1e-9) {
+				target_seg = i;
+			} else {
+				break;
+			}
+		}
+		if (frame < slot_base_frame[slot]) {
+			jump = true;
+		} else if (frame > slot_produced_frame[slot] && target_seg > slot_cur_seg[slot]) {
+			jump = true;
+		}
+	}
+	if (!jump) {
+		slot_seek_target[slot] = frame;
+		pthread_mutex_unlock(&info_lock);
+		return false;
+	}
+	slot_jump_target[slot] = frame;
+	unsigned epoch = slot_jump_epoch[slot] + 1;
+	if (!epoch) {
+		epoch = 1;
+	}
+	slot_jump_epoch[slot] = epoch;
+	slot_seek_target[slot] = frame;
+	pthread_mutex_unlock(&info_lock);
+
+	streambridge_state_t state;
+	streambridge_state(file->bridge, &state);
+	if (state.eof || state.failed || state.canceled) {
+		// The producer for the old position already finished (or failed).
+		// Start a fresh source for this leased slot; its open parses the
+		// playlist/init and points the local file at the target segment.
+		ampapi_song_t song;
+		if (!ampstream_song_for(file->amp_path, &song) || !song_play_id(&song)[0]) {
+			pthread_mutex_lock(&info_lock);
+			slot_jump_acked[slot] = epoch;
+			pthread_mutex_unlock(&info_lock);
+			return false;
+		}
+		amp_source_t *st = calloc(1, sizeof(*st));
+		if (!st) {
+			pthread_mutex_lock(&info_lock);
+			slot_jump_acked[slot] = epoch;
+			pthread_mutex_unlock(&info_lock);
+			return false;
+		}
+		st->slot_index = slot;
+		st->bridge = file->bridge;
+		snprintf(st->file_path, sizeof(st->file_path), "%s", file->file_path);
+		snprintf(st->adam_id, sizeof(st->adam_id), "%.31s", song_play_id(&song));
+		st->has_start_seek = true;
+		st->start_seek_frame = frame;
+		st->start_seek_epoch = epoch;
+		st->source_token = amp_next_source_token();
+		pthread_mutex_lock(&info_lock);
+		unsigned prev_token = slot_source_token[slot];
+		bool owner = slot_jump_epoch[slot] == epoch;
+		if (owner) {
+			slot_source_token[slot] = st->source_token;
+		}
+		pthread_mutex_unlock(&info_lock);
+		if (!owner) {
+			free(st);
+			return true;
+		}
+		if (!streambridge_start_source(file->bridge, &amp_source_ops, st, 0, false)) {
+			pthread_mutex_lock(&info_lock);
+			if (slot_source_token[slot] == st->source_token) {
+				slot_source_token[slot] = prev_token;
+			}
+			if (slot_jump_epoch[slot] == epoch) {
+				slot_jump_acked[slot] = epoch;
+			}
+			pthread_mutex_unlock(&info_lock);
+			free(st);
+			return false;
+		}
+		return true;
+	}
+	streambridge_interrupt_io(file->bridge);
+	return true;
 }
 
 ampstream_start_state_t ampstream_start_state(const char *path) {

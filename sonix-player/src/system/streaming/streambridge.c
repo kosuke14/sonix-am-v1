@@ -501,6 +501,20 @@ no_condition:
 	return NULL;
 }
 
+// Shuts down the current socket without changing the generation. A producer
+// waiting in a weak-Wi-Fi recv returns at once to notice a new seek jump; the
+// bridge/source stays alive and decides what to do with the failed fetch.
+void streambridge_interrupt_io(streambridge_t *b) {
+	if (!b) {
+		return;
+	}
+	pthread_mutex_lock(&b->lock);
+	if (b->fd >= 0) {
+		shutdown(b->fd, SHUT_RDWR);
+	}
+	pthread_mutex_unlock(&b->lock);
+}
+
 void streambridge_cancel(streambridge_t *b) {
 	if (!b) {
 		return;

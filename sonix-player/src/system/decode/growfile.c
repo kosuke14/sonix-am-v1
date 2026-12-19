@@ -167,6 +167,24 @@ growfile_t *growfile_open(const char *path) {
 	return g;
 }
 
+bool growfile_reopen(growfile_t *g) {
+	if (!g) {
+		return false;
+	}
+	FILE *f = fopen(g->path, "rb");
+	if (!f) {
+		return false;
+	}
+	(void)setvbuf(f, NULL, _IOFBF, 32 * 1024);
+	if (g->f) {
+		fclose(g->f);
+	}
+	g->f = f;
+	g->pos = 0;
+	g->starved = false;
+	return true;
+}
+
 void growfile_close(growfile_t *g) {
 	if (!g) {
 		return;

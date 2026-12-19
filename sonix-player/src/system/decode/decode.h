@@ -179,6 +179,10 @@ bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds)
 // Lets the producer run ahead of its pacing window while the audio thread
 // waits for a forward seek target (0 clears it).
 void decoder_amp_set_seek_target(decoder_t *dec, uint64_t frame);
+// Requests an Apple Music seek target; true when the producer is jumping to a
+// distant HLS segment (see ampstream_file_request_seek).
+bool decoder_amp_seek_request(decoder_t *dec, uint64_t frame);
+bool decoder_amp_seek_pending(decoder_t *dec);
 
 // True if this file is still growing while being read.
 //
