@@ -7,6 +7,7 @@
 #include "ampfairplay.h"
 #include "ampkey.h"
 #include "src/system/net/http.h"
+#include "src/system/streaming/streamturn.h"
 #include "src/system/decode/growfile.h"
 
 #include <dirent.h>
@@ -69,7 +70,9 @@ __attribute__((weak)) const char *storage_sd_root(void);
 // decoder's ring in anonymous RAM at once.
 #define AMP_FILE_MAGIC "AMPSTRM1"
 #define AMP_FILE_HEADER_SIZE 56
-#define AMP_FILE_PRIME_BYTES (256 * 1024)
+// Same initial reserve as Qobuz/Tidal (streamturn.h); the producer may widen
+// it after measuring the network, as qobuzcache_start() does.
+#define AMP_FILE_PRIME_BYTES STREAM_PREBUFFER
 // Small AAC slices stay in RAM (a fraction of a megabyte); larger ALAC/EC-3
 // slices use the card temp file so no multi-megabyte scratch lives on the heap.
 // An Atmos segment is ~1.4 MB; keeping it mapped from the card instead of on
@@ -80,11 +83,6 @@ __attribute__((weak)) const char *storage_sd_root(void);
 // cache, so the Bluetooth playback thread never has to wait on an SD read,
 // and the CPU/network work is spread across the track instead of one burst.
 #define AMP_PACE_SECONDS 7.0
-// When a segment fetch itself takes a large share of that segment's playing
-// time (weak Wi-Fi), widen the read-ahead window toward this many seconds,
-// still bounded by the same 5 MB file tail cap. This changes only how much of
-// the local growfile is kept unread (page cache), never anonymous heap.
-#define AMP_PACE_SLOW_SECONDS 12.0
 #define AMP_PACE_MIN (512L * 1024L)
 #define AMP_PACE_MAX (5L * 1024 * 1024)
 // Seek checkpoints: one entry every so many access units. Walking at most 31
@@ -137,7 +135,13 @@ static unsigned slot_jump_acked[2];
 static uint64_t slot_jump_target[2];
 static unsigned slot_source_token[2];
 static unsigned slot_file_epoch[2];
+static long slot_start_reserve[2];
+static double slot_net_bps[2];
+static double slot_track_bps[2];
+static double slot_total_duration[2];
 static unsigned next_source_token;
+static void (*amp_slow_start_cb)(int seconds);
+static long amp_last_slow_notice_ms;
 
 // ---------------------------------------------------------------------------
 // the source state: everything one start of one track owns
@@ -163,6 +167,16 @@ typedef struct {
 	unsigned start_seek_epoch;
 	unsigned source_token;
 	streambridge_t *bridge;
+	bool have_plan;
+	bool start_measured;
+	bool suppress_slow_cb;
+	double duration_secs;
+	unsigned long long net_bytes;
+	long net_probe_accum_ms;
+	long net_probe_fetch_t0;
+	bool net_probe_active;
+	long start_reserve;
+	double net_bps;
 	uint64_t timeline_ticks; // sum of emitted sample durations (mdhd units)
 	uint64_t written_ticks;  // timeline_ticks covered by bytes already written
 	uint32_t index_seen;     // access units passed; checkpoint every stride
@@ -201,6 +215,8 @@ typedef struct {
 		} items[AMP_BATCH_MAX];
 	} batch;
 } amp_source_t;
+
+static void amp_net_progress(amp_source_t *st, size_t bytes);
 
 // ---------------------------------------------------------------------------
 // small pieces
@@ -321,6 +337,7 @@ static bool fetch_piece(streambridge_source_t *src, const char *url, bool has_ra
 		if (n == 0) {
 			break;
 		}
+		amp_net_progress(src->user, (size_t)n);
 		skip -= (uint64_t)n;
 	}
 	while (got < want) {
@@ -333,6 +350,7 @@ static bool fetch_piece(streambridge_source_t *src, const char *url, bool has_ra
 		if (n == 0) {
 			break;
 		}
+		amp_net_progress(src->user, (size_t)n);
 		got += (size_t)n;
 	}
 	close_piece_stream(src, &st);
@@ -541,6 +559,128 @@ static bool amp_jump_base_for_target(const amphls_playlist_t *list, const ampfp4
 	}
 }
 
+static long amp_now_ms(void);
+
+// Total local-file size estimate from HLS byte ranges. Used both for growfile
+// progress and for the Qobuz-style measured startup reserve.
+static bool amp_list_total_est(const amphls_playlist_t *list, long *out) {
+	uint64_t est = AMP_FILE_HEADER_SIZE;
+	if (!list || !out || list->count <= 0) {
+		return false;
+	}
+	for (int i = 0; i < list->count; i++) {
+		if (!list->segments[i].has_range || list->segments[i].range_length == 0) {
+			return false;
+		}
+		est += list->segments[i].range_length;
+		if (est > 0x7fffffffULL) {
+			return false;
+		}
+	}
+	*out = (long)est;
+	return true;
+}
+
+void ampstream_set_slow_start_cb(void (*cb)(int seconds)) { amp_slow_start_cb = cb; }
+
+static bool amp_claim_slow_notice(void) {
+	long now = amp_now_ms();
+	pthread_mutex_lock(&info_lock);
+	bool ok = now - amp_last_slow_notice_ms >= 5000 || now < amp_last_slow_notice_ms;
+	if (ok) {
+		amp_last_slow_notice_ms = now;
+	}
+	pthread_mutex_unlock(&info_lock);
+	return ok;
+}
+
+// Mirror of qobuzcache_start()'s measured prebuffer calculation, using the
+// shared STREAM_* constants from streamturn.h. Only audio-segment fetch time
+// is measured (as Qobuz times its audio-stream probe, not metadata requests).
+// Once STREAM_PROBE bytes have arrived, the observed rate -- only when at least
+// 0.3 s was spent, as in Qobuz -- chooses the startup reserve and, when it
+// implies a wait of at least two seconds, reports the estimate to the interface.
+static void amp_net_progress(amp_source_t *st, size_t bytes) {
+	if (!st || !bytes || !st->net_probe_active || st->start_measured) {
+		return;
+	}
+	st->net_bytes += bytes;
+	if (!st->have_plan || st->total_est <= AMP_FILE_HEADER_SIZE || st->duration_secs <= 0.0) {
+		return;
+	}
+	long want0 = st->total_est < STREAM_PREBUFFER ? st->total_est : STREAM_PREBUFFER;
+	long probe = want0 < STREAM_PROBE ? want0 : STREAM_PROBE;
+	if (probe < 1) {
+		probe = 1;
+	}
+	if (st->net_bytes < (unsigned long long)probe) {
+		return;
+	}
+	st->start_measured = true;
+	long elapsed_ms = st->net_probe_accum_ms + (amp_now_ms() - st->net_probe_fetch_t0);
+	double elapsed = elapsed_ms > 0 ? (double)elapsed_ms / 1000.0 : 0.0;
+	double measured = elapsed > 0.3 ? (double)st->net_bytes / elapsed : 0.0;
+	double required = (double)st->total_est / st->duration_secs;
+	double want = (double)want0;
+	if (required > 0.0) {
+		double floor_bytes = required * STREAM_HEAD_SECS;
+		if (floor_bytes > want) {
+			want = floor_bytes;
+		}
+		if (want > (double)st->total_est) {
+			want = (double)st->total_est;
+		}
+	}
+	int wait_secs = 0;
+	if (measured > 0.0 && required > 0.0) {
+		double head = (double)st->total_est * (1.0 - measured / (required * 1.2));
+		double cap = required * STREAM_HEAD_MAX_SECS;
+		if (head > cap) {
+			head = cap;
+		}
+		if (head > want) {
+			want = head;
+		}
+		if (want > (double)st->total_est) {
+			want = (double)st->total_est;
+		}
+		if (want > (double)AMP_PACE_MAX) {
+			want = (double)AMP_PACE_MAX; // never grow the local-file page cache past the existing cap
+		}
+		long remaining = (long)want - (long)st->net_bytes;
+		if (remaining < 0) {
+			remaining = 0;
+		}
+		wait_secs = (int)((double)remaining / measured);
+		st->net_bps = measured;
+	}
+	if (want < (double)AMP_FILE_HEADER_SIZE) {
+		want = (double)AMP_FILE_HEADER_SIZE;
+	}
+	st->start_reserve = (long)want;
+	if ((long)st->pace_bytes < st->start_reserve) {
+		st->pace_bytes = (size_t)st->start_reserve;
+		if (st->pace_bytes > (size_t)AMP_PACE_MAX) {
+			st->pace_bytes = (size_t)AMP_PACE_MAX;
+		}
+	}
+	st->net_bps = measured > 0.0 ? measured : st->net_bps;
+	if (st->slot_index >= 0 && st->slot_index < 2) {
+		bool prefetch = __atomic_load_n(&slot_prefetching[st->slot_index], __ATOMIC_RELAXED) != 0;
+		pthread_mutex_lock(&info_lock);
+		slot_start_reserve[st->slot_index] = st->start_reserve;
+		slot_net_bps[st->slot_index] = st->net_bps;
+		pthread_mutex_unlock(&info_lock);
+		if (wait_secs >= 2 && amp_slow_start_cb && !st->suppress_slow_cb && !prefetch &&
+			amp_claim_slow_notice()) {
+			fprintf(stderr,
+					"ampstream: slow connection: measured %.0f KB/s, starting with %ld KB of %ld, about %d s\n",
+					measured / 1024.0, st->start_reserve / 1024, st->total_est / 1024, wait_secs);
+			amp_slow_start_cb(wait_secs);
+		}
+	}
+}
+
 static void amp_points_clear_locked(int slot) {
 	if (slot < 0 || slot >= 2) {
 		return;
@@ -577,6 +717,10 @@ static void amp_slot_meta_reset_locked(int slot) {
 	slot_jump_target[slot] = 0;
 	slot_source_token[slot] = 0;
 	slot_file_epoch[slot] = 0;
+	slot_start_reserve[slot] = 0;
+	slot_net_bps[slot] = 0.0;
+	slot_track_bps[slot] = 0.0;
+	slot_total_duration[slot] = 0.0;
 }
 
 static unsigned amp_next_source_token(void) {
@@ -756,7 +900,6 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 // the player silently step a selected Lossless/Hi-Res track down to AAC.
 // Media segments themselves are fetched to a card file and mapped read-only,
 // so this bounds the container, not anonymous heap.
-static long amp_now_ms(void);
 static size_t pick_budget(void) { return AMP_SCRATCH_BUDGET; }
 size_t ampstream_pick_budget(void) { return pick_budget(); }
 
@@ -802,6 +945,7 @@ static bool fetch_piece_to_file(streambridge_source_t *src, const char *url, boo
 		if (n == 0) {
 			break;
 		}
+		amp_net_progress(src->user, (size_t)n);
 		skip -= (uint64_t)n;
 	}
 	while (got < want) {
@@ -816,6 +960,7 @@ static bool fetch_piece_to_file(streambridge_source_t *src, const char *url, boo
 		if (n == 0) {
 			break;
 		}
+		amp_net_progress(src->user, (size_t)n);
 		if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
 			close_piece_stream(src, &st);
 			snprintf(error, error_size, "amp_disk_write_failed");
@@ -884,6 +1029,12 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 	size_t cap = seg->has_range ? (size_t)seg->range_length : AMP_FRAGMENT_MAX;
 	size_t len = 0;
 	long fetch_t0 = amp_now_ms();
+	bool probe_this_segment = !st->start_measured && !st->suppress_slow_cb && st->have_plan &&
+							  st->total_est > AMP_FILE_HEADER_SIZE && st->duration_secs > 0.0;
+	if (probe_this_segment) {
+		st->net_probe_fetch_t0 = fetch_t0;
+		st->net_probe_active = true;
+	}
 	if (cap <= AMP_RAM_SEGMENT_MAX) {
 		uint8_t *buf = malloc(cap + 1);
 		if (!buf) {
@@ -936,6 +1087,12 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 		st->scratch_len = len;
 		st->scratch_mapped = true;
 	}
+	if (probe_this_segment) {
+		st->net_probe_active = false;
+		if (!st->start_measured) {
+			st->net_probe_accum_ms += amp_now_ms() - st->net_probe_fetch_t0;
+		}
+	}
 	ampfp4_fragment_t frag;
 	if (!ampfp4_parse_fragment(st->scratch, len, (uint32_t)st->init.track_id, &st->init, &frag,
 							   error, error_size)) {
@@ -945,20 +1102,47 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 	st->frag_index = 0;
 	snprintf(st->seg_key, sizeof(st->seg_key), "%s", key);
 	long fetch_ms = amp_now_ms() - fetch_t0;
-	if (seg->duration > 0.0 && st->bytes_per_sec > 0.0 && fetch_ms > 300 &&
-		(double)fetch_ms > seg->duration * 350.0) {
-		double ahead = st->bytes_per_sec * AMP_PACE_SLOW_SECONDS;
-		if (ahead > (double)AMP_PACE_MAX) {
-			ahead = (double)AMP_PACE_MAX;
-		}
-		if (ahead < (double)AMP_PACE_MIN) {
-			ahead = (double)AMP_PACE_MIN;
-		}
-		if ((size_t)ahead > st->pace_bytes) {
-			st->pace_bytes = (size_t)ahead;
-			fprintf(stderr,
-					"ampstream: slow segment fetch (%ld ms for %.1f s) -> read-ahead %ld KB\n",
-					fetch_ms, seg->duration, (long)(st->pace_bytes / 1024));
+	if (st->have_plan && st->total_est > AMP_FILE_HEADER_SIZE && st->duration_secs > 0.0 &&
+		fetch_ms >= 200) {
+		long seg_bytes = seg->has_range && seg->range_length > 0 ? (long)seg->range_length : (long)len;
+		double measured = seg_bytes > 0 ? (double)seg_bytes / ((double)fetch_ms / 1000.0) : 0.0;
+		double required = (double)st->total_est / st->duration_secs;
+		if (measured > 0.0 && required > 0.0) {
+			st->net_bps = measured;
+			// Same reserve calculation as qobuzcache_start(): floor of three
+			// seconds of music, plus the network-deficit headroom capped at
+			// twelve seconds, bounded by the local-file page cache ceiling.
+			double ahead = required * STREAM_HEAD_SECS;
+			double head = (double)st->total_est * (1.0 - measured / (required * 1.2));
+			double cap = required * STREAM_HEAD_MAX_SECS;
+			if (head > cap) {
+				head = cap;
+			}
+			if (head > ahead) {
+				ahead = head;
+			}
+			double baseline = st->bytes_per_sec * AMP_PACE_SECONDS;
+			if (ahead < baseline) {
+				ahead = baseline;
+			}
+			if (ahead > (double)AMP_PACE_MAX) {
+				ahead = (double)AMP_PACE_MAX;
+			}
+			if (ahead < (double)AMP_PACE_MIN) {
+				ahead = (double)AMP_PACE_MIN;
+			}
+			if ((size_t)ahead > st->pace_bytes) {
+				st->pace_bytes = (size_t)ahead;
+				fprintf(stderr,
+						"ampstream: slow fetch %ld ms for %.1f s (%.0f KB/s, need %.0f) -> read-ahead %ld KB\n",
+						fetch_ms, seg->duration, measured / 1024.0, required / 1024.0,
+						(long)(st->pace_bytes / 1024));
+			}
+			if (st->slot_index >= 0 && st->slot_index < 2) {
+				pthread_mutex_lock(&info_lock);
+				slot_net_bps[st->slot_index] = measured;
+				pthread_mutex_unlock(&info_lock);
+			}
 		}
 	}
 	st->seg_next++;
@@ -1143,6 +1327,13 @@ static void amp_cache_sweep_once(void) {
 static bool amp_source_open(streambridge_source_t *src, char *error, size_t error_size) {
 	amp_source_t *st = src->user;
 	st->src = src;
+	st->net_bytes = 0;
+	st->net_probe_accum_ms = 0;
+	st->net_probe_fetch_t0 = 0;
+	st->net_probe_active = false;
+	st->start_measured = false;
+	st->have_plan = false;
+	st->suppress_slow_cb = st->has_start_seek;
 	snprintf(st->scratch_path, sizeof(st->scratch_path), "%.500s.seg", st->file_path);
 	st->text = malloc(AMP_TEXT_SIZE);
 	st->concat = malloc(AMP_EMIT_SIZE);
@@ -1202,6 +1393,12 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		st->list.count == 0) {
 		snprintf(error, error_size, "%s", error[0] ? error : "amp_no_segments");
 		return false;
+	}
+	st->duration_secs = st->list.total_duration;
+	long est_early = 0;
+	if (amp_list_total_est(&st->list, &est_early)) {
+		st->total_est = est_early;
+		st->have_plan = true;
 	}
 	if (!st->list.init_url[0]) {
 		snprintf(error, error_size, "amp_no_init_segment");
@@ -1273,24 +1470,15 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	// frame bytes (the moof headers are tiny), which is enough for growfile's
 	// progress/headroom accounting. When a segment lacks a range, leave total
 	// unknown: the reader still waits on growfile progress and EOF.
-	long total_est = 0;
-	bool have_est = true;
-	uint64_t est = AMP_FILE_HEADER_SIZE;
-	for (int i = 0; i < st->list.count; i++) {
-		if (!st->list.segments[i].has_range || st->list.segments[i].range_length == 0) {
-			have_est = false;
-			break;
-		}
-		est += st->list.segments[i].range_length;
-		if (est > 0x7fffffffULL) {
-			have_est = false;
-			break;
-		}
+	long total_est = st->have_plan ? st->total_est : 0;
+	bool have_est = st->have_plan;
+	st->start_reserve = AMP_FILE_PRIME_BYTES;
+	if (total_est > AMP_FILE_HEADER_SIZE && total_est < st->start_reserve) {
+		st->start_reserve = total_est;
 	}
-	if (have_est) {
-		total_est = (long)est;
+	if (!have_est) {
+		st->start_reserve = AMP_FILE_PRIME_BYTES;
 	}
-	st->total_est = total_est;
 	st->pace_bytes = (size_t)AMP_PACE_MAX;
 	st->started_ms = amp_now_ms();
 	if (have_est && st->list.total_duration > 0.5 && total_est > AMP_FILE_HEADER_SIZE) {
@@ -1303,6 +1491,12 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 			ahead = (double)AMP_PACE_MAX;
 		}
 		st->pace_bytes = (size_t)ahead;
+	}
+	if ((long)st->pace_bytes < st->start_reserve) {
+		st->pace_bytes = (size_t)st->start_reserve;
+		if (st->pace_bytes > (size_t)AMP_PACE_MAX) {
+			st->pace_bytes = (size_t)AMP_PACE_MAX;
+		}
 	}
 	st->flushed_pos = st->file_pos;
 	growfile_announce(st->file_path, total_est);
@@ -1340,6 +1534,10 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		slot_seg_start[st->slot_index] = seg_starts;
 		slot_seg_count[st->slot_index] = seg_count;
 		slot_file_epoch[st->slot_index]++;
+		slot_start_reserve[st->slot_index] = st->start_reserve;
+		slot_net_bps[st->slot_index] = st->net_bps;
+		slot_track_bps[st->slot_index] = st->bytes_per_sec;
+		slot_total_duration[st->slot_index] = st->duration_secs;
 		if (st->start_seek_epoch && slot_source_token[st->slot_index] == st->source_token) {
 			slot_jump_acked[st->slot_index] = st->start_seek_epoch;
 		}
@@ -2403,14 +2601,21 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 	}
 
 	// Prime on the first audio bytes (or the end of a short/failed track)
-	// before handing the decoder to the playback thread. The previous RAM
-	// bridge waited for 512 KiB; 256 KiB of the local file gives the same
-	// cushion without holding a fragment in anonymous memory.
+	// before handing the decoder to the playback thread. The reserve follows
+	// the Qobuz-style measured startup computation once the probe has landed.
 	int prime_waited = 0;
 	while (prime_waited < 60000) {
+		long reserve = AMP_FILE_PRIME_BYTES;
+		if (slot_index >= 0 && slot_index < 2) {
+			pthread_mutex_lock(&info_lock);
+			if (slot_start_reserve[slot_index] > 0) {
+				reserve = slot_start_reserve[slot_index];
+			}
+			pthread_mutex_unlock(&info_lock);
+		}
 		struct stat stbuf;
 		if (stat(file_path, &stbuf) == 0 &&
-			stbuf.st_size >= (off_t)(AMP_FILE_HEADER_SIZE + AMP_FILE_PRIME_BYTES)) {
+			stbuf.st_size >= (off_t)(AMP_FILE_HEADER_SIZE + reserve)) {
 			break;
 		}
 		bool found = false, terminal = false, failed = false;
@@ -2628,12 +2833,41 @@ bool ampstream_file_seek_pending(const ampstream_file_t *file) {
 // target's HLS segment. Returns true when a jump/restart is pending; the caller
 // must wait until ampstream_file_seek_pending() clears and the produced frame
 // count reaches the target before computing a seek hint.
+static void amp_note_seek_estimate(int slot, int target_seg) {
+	if (!amp_slow_start_cb || slot < 0 || slot >= 2) {
+		return;
+	}
+	pthread_mutex_lock(&info_lock);
+	double net_bps = slot_net_bps[slot];
+	double track_bps = slot_track_bps[slot];
+	double total_dur = slot_total_duration[slot];
+	double seg_start = 0.0, seg_end = 0.0;
+	bool have_seg = false;
+	if (slot_seg_start[slot] && target_seg >= 0 && target_seg < slot_seg_count[slot] && total_dur > 0.0) {
+		seg_start = slot_seg_start[slot][target_seg];
+		seg_end = target_seg + 1 < slot_seg_count[slot] ? slot_seg_start[slot][target_seg + 1] : total_dur;
+		have_seg = seg_end > seg_start;
+	}
+	pthread_mutex_unlock(&info_lock);
+	if (!have_seg || net_bps <= 0.0 || track_bps <= 0.0) {
+		return;
+	}
+	double seg_bytes = (seg_end - seg_start) * track_bps;
+	int wait_secs = (int)(seg_bytes / net_bps);
+	if (wait_secs < 2 || !amp_claim_slow_notice()) {
+		return;
+	}
+	fprintf(stderr, "ampstream: slow connection: seek segment estimate about %d s\n", wait_secs);
+	amp_slow_start_cb(wait_secs);
+}
+
 bool ampstream_file_request_seek(ampstream_file_t *file, uint64_t frame) {
 	if (!file || file->slot < 0 || file->slot >= 2) {
 		return false;
 	}
 	int slot = file->slot;
 	bool jump = false;
+	int jump_seg = -1;
 	pthread_mutex_lock(&info_lock);
 	if (slot_seg_start[slot] && slot_seg_count[slot] > 0 && slot_meta_rate[slot] > 0) {
 		uint64_t lookup = frame > slot_seek_margin[slot] ? frame - slot_seek_margin[slot] : 0;
@@ -2651,6 +2885,9 @@ bool ampstream_file_request_seek(ampstream_file_t *file, uint64_t frame) {
 		} else if (frame > slot_produced_frame[slot] && target_seg > slot_cur_seg[slot]) {
 			jump = true;
 		}
+		if (jump) {
+			jump_seg = target_seg;
+		}
 	}
 	if (!jump) {
 		slot_seek_target[slot] = frame;
@@ -2665,6 +2902,7 @@ bool ampstream_file_request_seek(ampstream_file_t *file, uint64_t frame) {
 	slot_jump_epoch[slot] = epoch;
 	slot_seek_target[slot] = frame;
 	pthread_mutex_unlock(&info_lock);
+	amp_note_seek_estimate(slot, jump_seg);
 
 	streambridge_state_t state;
 	streambridge_state(file->bridge, &state);
@@ -2723,11 +2961,36 @@ bool ampstream_file_request_seek(ampstream_file_t *file, uint64_t frame) {
 	return true;
 }
 
+void ampstream_file_note_wait(ampstream_file_t *file, double have_secs, double want_secs) {
+	if (!file || file->slot < 0 || file->slot >= 2 || want_secs <= have_secs || !amp_slow_start_cb) {
+		return;
+	}
+	pthread_mutex_lock(&info_lock);
+	double net_bps = slot_net_bps[file->slot];
+	double track_bps = slot_track_bps[file->slot];
+	pthread_mutex_unlock(&info_lock);
+	if (net_bps <= 0.0 || track_bps <= 0.0) {
+		return;
+	}
+	double deficit = (want_secs - have_secs) * track_bps;
+	int wait_secs = (int)(deficit / net_bps);
+	if (wait_secs < 2) {
+		return;
+	}
+	if (!amp_claim_slow_notice()) {
+		return;
+	}
+	fprintf(stderr, "ampstream: slow connection: refill about %d s (%.1f s ahead, %.0f KB/s)\n", wait_secs,
+			have_secs, net_bps / 1024.0);
+	amp_slow_start_cb(wait_secs);
+}
+
 ampstream_start_state_t ampstream_start_state(const char *path) {
 	if (!path || !ampstream_owns(path)) {
 		return AMPSTREAM_START_FAILED;
 	}
 	bool found = false, file_ready = false, eof = false, failed = false;
+	int slot = -1;
 	char file_path[512] = "";
 	pthread_mutex_lock(&lock);
 	for (int i = 0; i < 2; i++) {
@@ -2735,6 +2998,7 @@ ampstream_start_state_t ampstream_start_state(const char *path) {
 			continue;
 		}
 		found = true;
+		slot = i;
 		streambridge_state_t state;
 		streambridge_state(slots[i].bridge, &state);
 		failed = state.failed || state.canceled;
@@ -2757,9 +3021,17 @@ ampstream_start_state_t ampstream_start_state(const char *path) {
 	if (eof) {
 		return AMPSTREAM_START_READY; // short track or already fully produced
 	}
+	long reserve = AMP_FILE_PRIME_BYTES;
+	if (slot >= 0 && slot < 2) {
+		pthread_mutex_lock(&info_lock);
+		if (slot_start_reserve[slot] > 0) {
+			reserve = slot_start_reserve[slot];
+		}
+		pthread_mutex_unlock(&info_lock);
+	}
 	struct stat stbuf;
 	if (stat(file_path, &stbuf) == 0 &&
-		stbuf.st_size >= (off_t)(AMP_FILE_HEADER_SIZE + AMP_FILE_PRIME_BYTES)) {
+		stbuf.st_size >= (off_t)(AMP_FILE_HEADER_SIZE + reserve)) {
 		return AMPSTREAM_START_READY;
 	}
 	return AMPSTREAM_START_WAIT;

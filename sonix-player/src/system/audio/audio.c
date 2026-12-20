@@ -33,7 +33,9 @@
 #include <sched.h>
 #include <poll.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <dirent.h>
 #include <alloca.h>
 #include <alsa/asoundlib.h>
@@ -1115,10 +1117,16 @@ static void playback_scheduling_update(bool bluetooth) {
 	bool was_rt = playback_rt_priority;
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
+	pid_t tid = (pid_t)syscall(SYS_gettid);
 	if (bluetooth) {
 		bluetooth_promote_encoder_threads();
 		if (pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp) == 0) {
 			playback_rt_priority = false;
+			// Keep the decoder/feeder slightly ahead of UI/background CFS
+			// weight while remaining below the FIFO A2DP encoder and leaving
+			// the nice-10 producer enough CPU to decrypt the next segment.
+			// Nice -2 cannot starve a normal thread the way an RT turn can.
+			(void)setpriority(PRIO_PROCESS, (id_t)tid, -2);
 			fprintf(stderr,
 					"audio[%ld]: Bluetooth output: playback thread yields real time to the encoder\n",
 					log_ms());
@@ -1128,6 +1136,7 @@ static void playback_scheduling_update(bool bluetooth) {
 					log_ms(), strerror(errno));
 		}
 	} else {
+		(void)setpriority(PRIO_PROCESS, (id_t)tid, 0);
 		sp.sched_priority = 10;
 		if (pthread_setschedparam(pthread_self(), SCHED_RR, &sp) == 0) {
 			playback_rt_priority = true;
@@ -2513,6 +2522,14 @@ static void bt_start_probe_note(snd_pcm_t *pcm, snd_pcm_sframes_t written, int r
 	}
 	bt_start_rate = rate;
 	long now = log_ms();
+	// The stock daemon can create/recreate its codec thread after PCM open
+	// and after the first RUNNING probe; keep watching while the stream runs
+	// so the encoder never stays at SCHED_OTHER because we looked too early.
+	static long bt_promote_next_ms;
+	if (now >= bt_promote_next_ms || now < bt_promote_next_ms - 60000) {
+		bt_promote_next_ms = now + 5000;
+		bluetooth_promote_encoder_threads();
+	}
 
 	if (bt_start_said) {
 		if (bt_start_flow_at && now >= bt_start_flow_at) {
@@ -2937,6 +2954,9 @@ static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_fra
 	}
 
 	fprintf(stderr, "audio[%ld]: buffer run out (%.1f s ahead): waiting\n", log_ms(), head);
+	if (decoder_is_amp_file(dec)) {
+		decoder_amp_note_wait(dec, head, high);
+	}
 
 	int waited_ms = 0;
 	while (waited_ms < REBUFFER_MAX_WAIT_MS) {
@@ -2959,6 +2979,9 @@ static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_fra
 		if (head < 0 || head >= high) {
 			fprintf(stderr, "audio[%ld]: resuming with %.1f s buffered\n", log_ms(), head);
 			return;
+		}
+		if (decoder_is_amp_file(dec)) {
+			decoder_amp_note_wait(dec, head, high);
 		}
 
 		usleep(100 * 1000);
@@ -2992,6 +3015,7 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 		}
 		fprintf(stderr, "audio[%ld]: reading at the edge of the download (%.1f s ahead): waiting for the buffer\n",
 				log_ms(), head);
+		decoder_amp_note_wait(dec, head, high);
 		int waited_ms = 0;
 		while (waited_ms < REBUFFER_MAX_WAIT_MS) {
 			pthread_mutex_lock(&audio_mutex);
@@ -3008,6 +3032,7 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 				fprintf(stderr, "audio[%ld]: resuming with %.1f s buffered\n", log_ms(), head);
 				return;
 			}
+			decoder_amp_note_wait(dec, head, high);
 			usleep(100 * 1000);
 			waited_ms += 100;
 		}

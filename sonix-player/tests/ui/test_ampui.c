@@ -206,6 +206,7 @@ bool ampstream_forget(const char *path) { (void)path; return false; }
 unsigned ampstream_generation(void) { return 1; }
 void ampstream_prefetch(const char *path) { (void)path; }
 void ampstream_cancel(void) {}
+void ampstream_set_slow_start_cb(void (*cb)(int seconds)) { (void)cb; }
 bool ampstream_take_error(char *out, size_t size) {
 	if (out && size) { out[0] = '\0'; }
 	return false;

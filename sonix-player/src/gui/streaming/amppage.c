@@ -306,6 +306,17 @@ static lv_timer_t *play_open_timer;
 static char play_open_path[AMP_PATH_MAX];
 static int play_open_waited;
 
+// Same notice as Qobuz/Tidal: a transient popup, posted to the GUI thread
+// because the producer/playback threads can call it.
+static void amp_slow_start_async(void *user) {
+	int seconds = (int)(intptr_t)user;
+	char message[128];
+	snprintf(message, sizeof(message), tr("stream_slow_connection"), seconds);
+	gui_notify_popup(message);
+}
+
+static void on_amp_slow_start(int seconds) { gui_post(amp_slow_start_async, (void *)(intptr_t)seconds); }
+
 static void play_open_finish(void) { player_sheet_open(true); }
 
 static void play_open_cancel(void) {
@@ -4100,6 +4111,7 @@ void amppage_init(gui_config_t *cfg) {
 	anisette_set_server(config_get("applemusic", "anisette_url", ""));
 	device_state_add_prepare_cb(ampstream_prepare);
 	streamturn_register_abandon(ampstream_cancel);
+	ampstream_set_slow_start_cb(on_amp_slow_start);
 	ampitunes_set_root(storage_sd_root());
 	qobuzart_set_root(storage_sd_root()); // list covers, cached on the card
 	art_timer = lv_timer_create(art_poll_cb, 200, NULL);

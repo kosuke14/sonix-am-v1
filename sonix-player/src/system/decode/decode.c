@@ -2884,6 +2884,12 @@ bool decoder_amp_seek_pending(decoder_t *dec) {
 	return dec && dec->amp_file && ampstream_file_seek_pending(dec->amp_file);
 }
 
+void decoder_amp_note_wait(decoder_t *dec, double have_secs, double want_secs) {
+	if (dec && dec->amp_file) {
+		ampstream_file_note_wait(dec->amp_file, have_secs, want_secs);
+	}
+}
+
 bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds) {
 	if (!dec || !dec->amp_file || !seconds || sample_rate <= 0 || dec->total_pcm_frames == 0) {
 		return false;

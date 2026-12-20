@@ -307,8 +307,15 @@ static size_t g_jseg_off[JUMP_SEGS];
 static size_t g_jseg_len[JUMP_SEGS];
 static dbuf_t g_jtrack;
 static char g_variant_custom[4096];
+static char g_variant_slow[4096];
 static bool g_jtrack_enabled;
+static bool g_slow_variant;
+static int g_jtrack_slow_ms;
+static bool g_jtrack_slow_used;
+static volatile int g_slow_seconds;
 static int g_jseg_hits[JUMP_SEGS];
+
+static void test_slow_start_cb(int seconds) { g_slow_seconds = seconds; }
 
 static void build_big_clear_segment(dbuf_t *b, int seg_id) {
 	uint8_t payload[JUMP_PAYLOAD];
@@ -377,6 +384,12 @@ static void build_jump_fixtures(void) {
 						 g_jseg_len[i], g_jseg_off[i]);
 		assert(n > 0 && used + (size_t)n < sizeof(g_variant_custom));
 		used += (size_t)n;
+	}
+	snprintf(g_variant_slow, sizeof(g_variant_slow), "%s", g_variant_custom);
+	char *at = g_variant_slow;
+	while ((at = strstr(at, "2.995374150")) != NULL) {
+		memcpy(at, "0.300000000", 11);
+		at += 11;
 	}
 }
 
@@ -505,7 +518,9 @@ static void *http_serve(void *arg) {
 		} else if (strstr(req, "GET /master.m3u8 ")) {
 			text = g_master;
 		} else if (strstr(req, "GET /variant.m3u8 ")) {
-			text = (g_jtrack_enabled && g_variant_custom[0]) ? g_variant_custom : g_variant;
+			text = (g_jtrack_enabled && g_variant_custom[0])
+					   ? (g_slow_variant && g_variant_slow[0] ? g_variant_slow : g_variant_custom)
+					   : g_variant;
 		} else if (g_jtrack_enabled && strstr(req, "GET /jtrack.mp4 ")) {
 			if (rstart >= 0 && rend >= rstart && (size_t)(rend + 1) <= g_jtrack.len) {
 				for (int i = 0; i < JUMP_SEGS; i++) {
@@ -532,6 +547,12 @@ static void *http_serve(void *arg) {
 		} else {
 			status = 404;
 		}
+		bool slow_this =
+			g_jtrack_slow_ms > 0 && !g_jtrack_slow_used && bin && rstart == (long)g_jseg_off[0] &&
+			(size_t)(rend - rstart + 1) == g_jseg_len[0];
+		if (slow_this) {
+			g_jtrack_slow_used = true;
+		}
 		if (!text) {
 			text = "";
 		}
@@ -556,12 +577,23 @@ static void *http_serve(void *arg) {
 		(void)!write(fd, reply_head, (size_t)hn);
 		if (bin) {
 			size_t sent = 0;
-			while (sent < blen) {
-				ssize_t w = write(fd, bin + sent, blen - sent);
+			size_t first = slow_this ? blen / 2 : blen;
+			while (sent < first) {
+				ssize_t w = write(fd, bin + sent, first - sent);
 				if (w <= 0) {
 					break;
 				}
 				sent += (size_t)w;
+			}
+			if (slow_this) {
+				usleep((useconds_t)g_jtrack_slow_ms * 1000);
+				while (sent < blen) {
+					ssize_t w = write(fd, bin + sent, blen - sent);
+					if (w <= 0) {
+						break;
+					}
+					sent += (size_t)w;
+				}
 			}
 		} else {
 			(void)!write(fd, text, strlen(text));
@@ -910,6 +942,28 @@ int main(void) {
 		assert(ampstream_metadata(station_paths[1], &still));
 		assert(strncmp(still.title, "Station ", 8) == 0);
 	}
+
+	// ---- Qobuz-style slow start estimate ----
+	g_jtrack_enabled = true;
+	g_slow_variant = true;
+	g_jtrack_slow_used = false;
+	g_jtrack_slow_ms = 500;
+	g_slow_seconds = 0;
+	ampstream_set_slow_start_cb(test_slow_start_cb);
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *sb_slow = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(sb_slow);
+	ampstream_info_t sinfo;
+	ampstream_file_t *sfile = NULL;
+	assert(ampstream_file_open(g_paths[0], &sinfo, &sfile));
+	ampstream_file_close(sfile);
+	ampstream_release(sb_slow);
+	assert(g_slow_seconds >= 2);
+	fprintf(stderr, "slow start estimate ok (%d s)\n", g_slow_seconds);
+	ampstream_set_slow_start_cb(NULL);
+	g_slow_variant = false;
+	g_jtrack_slow_ms = 0;
 
 	// ---- far seek: jump straight to the target HLS segment ----
 	g_jtrack_enabled = true;

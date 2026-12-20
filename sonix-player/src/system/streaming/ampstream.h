@@ -124,6 +124,16 @@ ampstream_start_state_t ampstream_start_state(const char *path);
 // never silently replaced with AAC.
 size_t ampstream_pick_budget(void);
 
+// Qobuz-style slow connection notice: called once per stream when the measured
+// startup reserve needs at least two seconds to arrive, with the estimated
+// whole seconds. May be called from the producer thread; register a callback
+// that posts to the GUI like qobuzcache_set_slow_start_cb().
+void ampstream_set_slow_start_cb(void (*cb)(int seconds));
+// Mid-track refill estimate: if the read-ahead reserve is below `want_secs`,
+// compute how long the measured network rate needs to rebuild it and post the
+// same notice when >=2 s. Called from the playback thread.
+void ampstream_file_note_wait(ampstream_file_t *file, double have_secs, double want_secs);
+
 // Display metadata for the queue entry the path names.
 bool ampstream_metadata(const char *path, song_metadata_t *out);
 

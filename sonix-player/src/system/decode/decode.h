@@ -183,6 +183,9 @@ void decoder_amp_set_seek_target(decoder_t *dec, uint64_t frame);
 // distant HLS segment (see ampstream_file_request_seek).
 bool decoder_amp_seek_request(decoder_t *dec, uint64_t frame);
 bool decoder_amp_seek_pending(decoder_t *dec);
+// Reports a mid-track refill wait through the same Qobuz-style slow
+// connection estimate used for initial loading.
+void decoder_amp_note_wait(decoder_t *dec, double have_secs, double want_secs);
 
 // True if this file is still growing while being read.
 //
