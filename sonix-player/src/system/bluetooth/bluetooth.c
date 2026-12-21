@@ -216,6 +216,10 @@ static char g_a2dp_streams[192];
 static void stream_stuck_reset(void);
 static uint32_t g_a2dp_streams_at;
 static bool g_a2dp_streams_wanted;
+// The playback thread asks for the A2DP encoder-priority walk instead of
+// running it itself: scanning /proc and calling sched_setscheduler inside the
+// audio loop is a stall right in the stream's feed path.
+static bool g_promote_encoder_wanted;
 static char g_codecs[BT_MAX_CODECS][BT_CODEC_MAX];
 static int g_codec_count;
 static char g_codec_selected[BT_CODEC_MAX];
@@ -4860,6 +4864,8 @@ static void *bluetooth_worker(void *arg) {
 		pthread_mutex_lock(&lock);
 		bool want_streams = g_a2dp_streams_wanted;
 		g_a2dp_streams_wanted = false;
+		bool want_promote = g_promote_encoder_wanted;
+		g_promote_encoder_wanted = false;
 		pthread_mutex_unlock(&lock);
 		if (want_streams && have_active) {
 			char streams[sizeof(g_a2dp_streams)];
@@ -4869,6 +4875,9 @@ static void *bluetooth_worker(void *arg) {
 				g_a2dp_streams_at = now_ms();
 				pthread_mutex_unlock(&lock);
 			}
+		}
+		if (want_promote && enabled) {
+			bluetooth_promote_encoder_threads();
 		}
 
 		if (have_active) {
@@ -5641,6 +5650,13 @@ unsigned bluetooth_sink_rate(void) {
 void bluetooth_request_a2dp_streams(void) {
 	pthread_mutex_lock(&lock);
 	g_a2dp_streams_wanted = true;
+	pthread_cond_signal(&wake);
+	pthread_mutex_unlock(&lock);
+}
+
+void bluetooth_request_encoder_promote(void) {
+	pthread_mutex_lock(&lock);
+	g_promote_encoder_wanted = true;
 	pthread_cond_signal(&wake);
 	pthread_mutex_unlock(&lock);
 }

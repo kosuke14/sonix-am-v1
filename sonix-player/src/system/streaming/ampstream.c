@@ -19,6 +19,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -78,11 +79,14 @@ __attribute__((weak)) const char *storage_sd_root(void);
 // An Atmos segment is ~1.4 MB; keeping it mapped from the card instead of on
 // the 55 MB device's heap leaves room for the decoder and UI on E-AC-3.
 #define AMP_RAM_SEGMENT_MAX (768 * 1024)
-// Producer pacing: stay a few seconds ahead of playback instead of decrypting
-// the whole track at full speed. The unread tail then remains in the page
-// cache, so the Bluetooth playback thread never has to wait on an SD read,
-// and the CPU/network work is spread across the track instead of one burst.
-#define AMP_PACE_SECONDS 7.0
+// Producer pacing: stay well ahead of playback instead of decrypting the
+// whole track at full speed. The unread tail then remains in the page cache,
+// so the playback thread never has to wait on an SD read, and a segment fetch
+// or a short CPU pause does not reach the edge of the file. The window is
+// bounded by AMP_PACE_MAX below; at 15 s it is about 3.2 MB for 24/48 ALAC and
+// 1.4 MB for E-AC-3, both inside the existing 5 MB ceiling. The fixed 512 KB
+// floor already gives AAC (about 32 KB/s) a longer window than this.
+#define AMP_PACE_SECONDS 15.0
 #define AMP_PACE_MIN (512L * 1024L)
 #define AMP_PACE_MAX (5L * 1024 * 1024)
 // Seek checkpoints: one entry every so many access units. Walking at most 31
@@ -1326,6 +1330,12 @@ static void amp_cache_sweep_once(void) {
 
 static bool amp_source_open(streambridge_source_t *src, char *error, size_t error_size) {
 	amp_source_t *st = src->user;
+	// The bridge worker starts as a nice-10 background thread, but while it
+	// is feeding the active Apple Music stream it is on the playback critical
+	// path: keep it at the ordinary foreground share so UI and decoder work
+	// cannot delay a segment fetch/decrypt until the read-ahead runs dry.
+	// Linux nice values are per-thread; who=0 targets this thread.
+	(void)setpriority(PRIO_PROCESS, 0, 0);
 	st->src = src;
 	st->net_bytes = 0;
 	st->net_probe_accum_ms = 0;
@@ -1766,6 +1776,16 @@ static bool producer_pace(amp_source_t *st, streambridge_source_t *src, char *er
 			usleep(50 * 1000);
 			return true;
 		}
+	}
+	// Fetching the next segment is not writing any more output into the
+	// local file yet. Let that network + scratch/parse work start as soon as
+	// the current segment is exhausted, even when the read-ahead window is
+	// full, so it overlaps with playback instead of waiting for the window to
+	// drain first and eating into the reserve. Emission is still paced by the
+	// caller on the next iterations, once the fragment has samples.
+	if ((st->frag.count == 0 || st->frag_index >= st->frag.count) &&
+		st->seg_next < st->list.count) {
+		return true;
 	}
 	long target = (long)st->pace_bytes;
 	long window = target / 4;

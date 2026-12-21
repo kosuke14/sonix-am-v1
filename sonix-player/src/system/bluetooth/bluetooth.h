@@ -172,6 +172,10 @@ bool bluetooth_audio_active(void);
 // true when at least one encoder thread was raised.
 bool bluetooth_promote_encoder_threads(void);
 
+// Asks the Bluetooth worker to do that walk, for callers on a playback or
+// real-time thread. Non-blocking; coalesced while one request is pending.
+void bluetooth_request_encoder_promote(void);
+
 // An A2DP PCM in either direction: headphones receiving from this player OR
 // a phone sending to its receiver. Unlike bluetooth_audio_active(), this is
 // for radio coexistence, not deciding where the player's own audio should go.

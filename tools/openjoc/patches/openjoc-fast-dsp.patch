@@ -222,10 +222,288 @@ index 283a24f..ccc2a16 100644
      render_timing: render_timing::SpeakerTimingState,
  }
 diff --git a/crates/openjoc-api/src/session.rs b/crates/openjoc-api/src/session.rs
-index 0d69840..b2ebfc9 100644
+index 0d69840..e7562a2 100644
 --- a/crates/openjoc-api/src/session.rs
 +++ b/crates/openjoc-api/src/session.rs
-@@ -1147,6 +1147,12 @@ impl OpenJocSession {
+@@ -1,7 +1,9 @@
+ use super::{
+     AppliedBinauralUpdate, BinauralState, BinauralUpdateAcceptance, BinauralUpdateApplyFailure,
+-    DEFAULT_DYNAMIC_BINAURAL_TRANSITION_SAMPLES, Duration, FINAL_LINKED_GAIN_LATENCY_SAMPLES,
+-    JocAccessUnitPcmDecoder, JocFrameInput, JocMetadataFrame, JocSpatialOperatorState,
++    ChannelLocation, DEFAULT_DYNAMIC_BINAURAL_TRANSITION_SAMPLES, DecodedAccessUnitPcm,
++    DecodedJocAccessUnitPcm, DialnormState, DownmixMetadata, Duration,
++    FINAL_LINKED_GAIN_LATENCY_SAMPLES, JocAccessUnitPcmDecoder, JocFrameInput, JocMetadataFrame,
++    JocSpatialOperatorState,
+     JocValidationProfile, LegacyCoreConfiguration, ListenerOrientationPreparer,
+     MAX_DEFERRED_PULL_AU_SAMPLES, MAX_DYNAMIC_BINAURAL_BLOCK_SAMPLES, MAX_DYNAMIC_HRIR_TAPS,
+     MAX_LISTENER_ORIENTATION_PULL_SAMPLES, OAMD_PAYLOAD_ID, OamdParseProfile, OpenJocConfig,
+@@ -802,6 +804,265 @@ impl OpenJocSession {
+         })
+     }
+ 
++    /// Pushes one complete JOC access unit together with externally decoded
++    /// base full-band PCM planes. The native player decodes the E-AC-3 base
++    /// bed with its fixed-point decoder and uses OpenJOC only for JOC/OAMD
++    /// reconstruction and rendering; this avoids the slower f64 E-AC-3 path
++    /// while preserving the same metadata and spatial pipeline.
++    pub fn push_packet_with_base_pcm(
++        &mut self,
++        packet: OpenJocPacket<'_>,
++        base_pcm_f32: &[&[f32]],
++    ) -> Result<OpenJocStatus, OpenJocError> {
++        let total_start = self.stage_timing_enabled.then(clock_now_ms);
++        if let Some(error) = &self.terminal_error {
++            return Err(error.legacy_error());
++        }
++        if self.drained {
++            return Err(OpenJocError::AlreadyDrained);
++        }
++        if self.has_pending_output() {
++            return Ok(OpenJocStatus::OutputPending);
++        }
++        if packet.data.is_empty() {
++            return Err(OpenJocError::InvalidPacket("packet is empty".to_owned()));
++        }
++        if packet.data.len() > openjoc_eac3::GENERAL_MAX_ACCESS_UNIT_BYTES {
++            return Err(OpenJocError::InvalidPacket(format!(
++                "packet exceeds the bounded {0}-byte General JOC access-unit limit",
++                openjoc_eac3::GENERAL_MAX_ACCESS_UNIT_BYTES
++            )));
++        }
++        if packet.discontinuity {
++            if let Err(error) = self.reset_stream_state() {
++                self.fail_closed(&error);
++                return Err(error);
++            }
++        }
++        self.check_timestamp(packet.pts_samples)?;
++        let frames = index_syncframes(packet.data)?;
++        let units = group_access_units(&frames)?;
++        let unit = units.first().copied().ok_or_else(|| {
++            OpenJocError::InvalidPacket("packet does not contain an access unit".to_owned())
++        })?;
++        if units.len() != 1 || unit.first_frame != 0 || unit.frame_count != frames.len() {
++            return Err(OpenJocError::InvalidPacket(
++                "a packet must contain exactly one complete JOC access unit".to_owned(),
++            ));
++        }
++        let core_stream_type = frames[unit.first_frame].header.stream_type;
++        if core_stream_type == StreamType::LegacyIndependent {
++            return Err(OpenJocError::Unsupported(
++                "external base PCM path requires E-AC-3 syntax".to_owned(),
++            ));
++        }
++        if self
++            .core_stream_type
++            .is_some_and(|expected| expected != core_stream_type)
++        {
++            return Err(OpenJocError::ProfileChanged);
++        }
++        if self.legacy_core_configuration.is_some() {
++            return Err(OpenJocError::ProfileChanged);
++        }
++        if let Some(expected) = self.sample_rate {
++            if expected != unit.sample_rate {
++                return Err(OpenJocError::FormatChanged {
++                    expected,
++                    actual: unit.sample_rate,
++                });
++            }
++        } else {
++            self.sample_rate = Some(unit.sample_rate);
++        }
++        let decode_start = self.stage_timing_enabled.then(clock_now_ms);
++        let SelectedMetadata {
++            metadata,
++            profile,
++            oamd_profile,
++            oamd_proof,
++        } = self.select_metadata(packet.data, &frames, unit)?;
++        let parsed_oamd = oamd_proof.parsed();
++        let joc_proof = ParsedJocProof::parse(&metadata.joc)
++            .map_err(|error| OpenJocError::Decode(error.to_string()))?;
++        let parsed_joc = joc_proof.parsed();
++        if let Some(previous) = self.selected_profile {
++            if previous != profile {
++                return Err(OpenJocError::ProfileChanged);
++            }
++        }
++        let oamd_total_object_count = parsed_oamd.prefix.object_count;
++        validate_complexity_index(metadata.complexity_index, oamd_total_object_count)?;
++        let expected_channels = usize::from(parsed_joc.header.channel_count);
++        if base_pcm_f32.len() != expected_channels {
++            return Err(OpenJocError::Decode(format!(
++                "expected {expected_channels} base PCM planes, got {}",
++                base_pcm_f32.len()
++            )));
++        }
++        let samples = usize::from(unit.samples);
++        if base_pcm_f32
++            .iter()
++            .any(|channel| channel.len() != samples || channel.iter().any(|v| !v.is_finite()))
++        {
++            return Err(OpenJocError::Decode(
++                "invalid external base PCM shape or samples".to_owned(),
++            ));
++        }
++        let locations = match (expected_channels, parsed_joc.header.downmix_index) {
++            (5, _) => vec![
++                ChannelLocation::Left,
++                ChannelLocation::Right,
++                ChannelLocation::Centre,
++                ChannelLocation::LeftSurround,
++                ChannelLocation::RightSurround,
++            ],
++            (7, 1) => vec![
++                ChannelLocation::Left,
++                ChannelLocation::Right,
++                ChannelLocation::Centre,
++                ChannelLocation::LeftSurround,
++                ChannelLocation::RightSurround,
++                ChannelLocation::LeftBack,
++                ChannelLocation::RightBack,
++            ],
++            (7, 2 | 4) => vec![
++                ChannelLocation::Left,
++                ChannelLocation::Right,
++                ChannelLocation::Centre,
++                ChannelLocation::LeftSurround,
++                ChannelLocation::RightSurround,
++                ChannelLocation::TopFrontLeft,
++                ChannelLocation::TopFrontRight,
++            ],
++            _ => {
++                return Err(OpenJocError::Decode(
++                    "unsupported external base PCM JOC topology".to_owned(),
++                ));
++            }
++        };
++        let dialnorm = DialnormState::new(self.config.dialnorm, 31);
++        let make_base = |lfe: Option<Vec<f64>>| DecodedAccessUnitPcm {
++            sample_rate: unit.sample_rate,
++            samples: unit.samples,
++            channel_locations: locations.clone(),
++            channels: vec![Vec::new(); expected_channels],
++            lfe_location: Some(ChannelLocation::Lfe(0)),
++            lfe,
++            downmix: DownmixMetadata::default(),
++            dialnorm,
++            dialnorm_segments: Vec::new(),
++        };
++        let joc_input_pcm = make_base(Some(vec![0.0_f64; samples]));
++        let compatibility_pcm = make_base(Some(vec![0.0_f64; samples]));
++        joc_input_pcm.validate_joc_topology()?;
++        joc_input_pcm.validate_joc_downmix_topology(parsed_joc.header.downmix_index)?;
++        let pcm_planes = DecodedJocAccessUnitPcm {
++            compatibility_pcm,
++            joc_input_pcm,
++        };
++        self.selected_profile.get_or_insert(profile);
++        self.downmix_index
++            .get_or_insert(parsed_joc.header.downmix_index);
++        self.object_count.get_or_insert(oamd_total_object_count);
++        self.complexity_index
++            .get_or_insert(metadata.complexity_index);
++        let frame_number = self.next_input_sample / u64::from(unit.samples);
++        let input = JocFrameInput {
++            sample_rate: unit.sample_rate,
++            downmix_pcm: &[],
++            base_lfe_pcm: pcm_planes.compatibility_pcm.lfe.as_deref(),
++            joc_payload: &metadata.joc,
++            oamd_payload: &metadata.oamd,
++            frame_index: frame_number,
++        };
++        let binding_profile =
++            classify_binding_codec_profile_for_frame(&metadata, parsed_oamd, profile, oamd_profile);
++        #[cfg(not(target_arch = "wasm32"))]
++        let reconstruction_start = decode_timing::start(self.decode_timing.enabled);
++        let frame = self
++            .payload_decoder
++            .decode_frame_with_parsed_payloads_to_frame_f32(
++                input,
++                oamd_profile,
++                binding_profile,
++                Some(joc_proof),
++                Some(oamd_proof),
++                base_pcm_f32,
++            )?;
++        if self.object_positions_enabled {
++            self.record_object_positions(&frame);
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        let joc_reconstruction = decode_timing::finish(reconstruction_start);
++        let decode_elapsed = decode_start.map(elapsed_since_ms);
++        #[cfg(not(target_arch = "wasm32"))]
++        let render_operation = OpenJocRenderOperation::Push {
++            input_start_sample: self.next_input_sample,
++            input_sample_count: unit.samples,
++            sample_rate: unit.sample_rate,
++        };
++        self.next_input_sample = self
++            .next_input_sample
++            .checked_add(u64::from(unit.samples))
++            .ok_or_else(|| OpenJocError::Decode("sample timeline overflow".to_owned()))?;
++        #[cfg(not(target_arch = "wasm32"))]
++        self.begin_render_observation();
++        let render_start = self.stage_timing_enabled.then(clock_now_ms);
++        let splice_tail = self.payload_decoder.take_splice_reconstruction_tail();
++        let rendered =
++            self.speaker
++                .render_frame_aligned(&frame, &pcm_planes, splice_tail.as_ref())?;
++        #[cfg(not(target_arch = "wasm32"))]
++        self.render_timing.record_speaker(&rendered);
++        let render_elapsed = render_start.map(elapsed_since_ms);
++        let binaural_start = self.stage_timing_enabled.then(clock_now_ms);
++        self.emit_rendered(rendered)?;
++        let binaural_elapsed = binaural_start.map(elapsed_since_ms).map(|elapsed| {
++            if self.config.render_mode == RenderMode::Binaural {
++                elapsed
++            } else {
++                Duration::ZERO
++            }
++        });
++        if let (Some(total_start), Some(decode), Some(render), Some(binaural)) = (
++            total_start,
++            decode_elapsed,
++            render_elapsed,
++            binaural_elapsed,
++        ) {
++            self.last_stage_timing = OpenJocStageTiming {
++                decode,
++                render,
++                binaural,
++                total: elapsed_since_ms(total_start),
++            };
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        if let Some(joc_reconstruction) = joc_reconstruction {
++            self.decode_timing.last = Some(OpenJocDecodeStageTiming {
++                input_start_sample: self.next_input_sample - u64::from(unit.samples),
++                input_sample_count: unit.samples,
++                sample_rate: unit.sample_rate,
++                eac3_decode: Duration::ZERO,
++                joc_reconstruction,
++                eac3_stages: openjoc_eac3::Eac3DecodeStageTiming::default(),
++                reconstruction_stages: self.payload_decoder.take_reconstruction_timing(),
++            });
++        }
++        self.core_stream_type = Some(core_stream_type);
++        self.legacy_core_configuration = None;
++        #[cfg(not(target_arch = "wasm32"))]
++        self.render_timing
++            .publish(render_operation, &self.speaker.render_timing);
++        let _ = packet.preroll;
++        Ok(if self.has_pending_output() {
++            OpenJocStatus::FrameAvailable
++        } else {
++            OpenJocStatus::NeedMoreInput
++        })
++    }
++
+     /// Receives one owned PCM frame. The queue is bounded to frames produced
+     /// by one send/drain operation; callers should receive before pushing.
+     /// Returns `None` in pull-binaural sessions; use
+@@ -1147,6 +1408,12 @@ impl OpenJocSession {
                  try_profile(JocValidationProfile::ObservedVendorCompat)
              }
              ValidationProfile::Auto => {
@@ -238,7 +516,7 @@ index 0d69840..b2ebfc9 100644
                  let parsed = parse_joc_access_unit(stream, frames, unit)?.ok_or_else(|| {
                      OpenJocError::InvalidPacket("JOC metadata is absent".to_owned())
                  })?;
-@@ -1164,7 +1170,21 @@ impl OpenJocSession {
+@@ -1164,7 +1431,21 @@ impl OpenJocSession {
                          });
                      }
                  }
@@ -261,7 +539,7 @@ index 0d69840..b2ebfc9 100644
              }
          }
      }
-@@ -1255,29 +1275,56 @@ impl OpenJocSession {
+@@ -1255,29 +1536,56 @@ impl OpenJocSession {
      }
  
      fn to_pcm_frame(&self, frame: &RenderedBlock) -> Result<OpenJocPcmFrame, OpenJocError> {
@@ -338,7 +616,7 @@ index 0d69840..b2ebfc9 100644
              }
          }
          let pts_samples = self
-@@ -1308,6 +1355,8 @@ impl OpenJocSession {
+@@ -1308,6 +1616,8 @@ impl OpenJocSession {
                  "Binaural stereo".to_owned(),
                  vec!["Left Ear".to_owned(), "Right Ear".to_owned()],
              )
@@ -534,6 +812,191 @@ index 00baff0..6b58240 100644
                  })
                  .unwrap();
              actual.extend(block.channels[0].iter().copied());
+diff --git a/crates/openjoc-bitio/src/lib.rs b/crates/openjoc-bitio/src/lib.rs
+index fa5c761..49004cc 100644
+--- a/crates/openjoc-bitio/src/lib.rs
++++ b/crates/openjoc-bitio/src/lib.rs
+@@ -127,47 +127,62 @@ impl<'a> BitReader<'a> {
+ }
+ 
+ impl BitRead for BitReader<'_> {
++    #[inline]
+     fn read_bit(&mut self) -> Result<bool, BitError> {
+-        Ok(self.read_bits(1)? != 0)
++        let bit_len = self.bit_len.ok_or(BitError::LengthOverflow)?;
++        let position = self.bit_position;
++        if position >= bit_len {
++            return Err(BitError::EndOfInput {
++                requested: 1,
++                remaining: 0,
++            });
++        }
++        let byte = self.bytes[position >> 3];
++        self.bit_position = position + 1;
++        Ok((byte >> (7 - (position & 7))) & 1 != 0)
+     }
+ 
++    #[inline]
+     fn read_bits(&mut self, n: u8) -> Result<u64, BitError> {
+         if n > 64 {
+             return Err(BitError::InvalidWidth { width: n });
+         }
+-
+         let requested = usize::from(n);
+-        let remaining = self.checked_remaining()?;
++        if requested == 0 {
++            return Ok(0);
++        }
++        let bit_len = self.bit_len.ok_or(BitError::LengthOverflow)?;
++        let start = self.bit_position;
++        let remaining = bit_len - start;
+         if requested > remaining {
+             return Err(BitError::EndOfInput {
+                 requested,
+                 remaining,
+             });
+         }
+-
+-        let end = self
+-            .bit_position
+-            .checked_add(requested)
+-            .ok_or(BitError::LengthOverflow)?;
+-        if requested == 0 {
+-            return Ok(0);
+-        }
+-
+-        let bytes = &self.bytes[self.bit_position / 8..end.div_ceil(8)];
+-        let trailing = (8 - end % 8) % 8;
+-        let value = match *bytes {
+-            [a] => u64::from(a) >> trailing,
+-            [a, b] => u64::from(u16::from_be_bytes([a, b])) >> trailing,
+-            [a, b, c] => u64::from(u32::from_be_bytes([0, a, b, c])) >> trailing,
+-            _ => {
+-                // An unaligned 64-bit field can occupy nine bytes.
+-                let joined = bytes
+-                    .iter()
+-                    .fold(0_u128, |word, &byte| (word << 8) | u128::from(byte));
+-                (joined >> trailing) as u64
+-            }
+-        };
++        let end = start + requested;
+         self.bit_position = end;
++        let start_byte = start >> 3;
++        let bit_offset = start & 7;
++        if n <= 16 {
++            let bytes = self.bytes;
++            let b0 = u32::from(bytes[start_byte]);
++            let b1 = bytes.get(start_byte + 1).copied().map_or(0, u32::from);
++            let b2 = bytes.get(start_byte + 2).copied().map_or(0, u32::from);
++            let word = (b0 << 16) | (b1 << 8) | b2;
++            let value = (word >> (24 - bit_offset - requested)) & ((1_u32 << requested) - 1);
++            return Ok(u64::from(value));
++        }
++        let bytes = self.bytes;
++        let start_byte = start >> 3;
++        let byte_count = (bit_offset + requested).div_ceil(8);
++        let mut joined = 0_u128;
++        for offset in 0..byte_count {
++            let byte = bytes.get(start_byte + offset).copied().unwrap_or(0);
++            joined = (joined << 8) | u128::from(byte);
++        }
++        let drop = byte_count * 8 - bit_offset - requested;
++        let value = (joined >> drop) as u64;
+         Ok(value & (u64::MAX >> (64 - requested)))
+     }
+ 
+diff --git a/crates/openjoc-capi/include/openjoc.h b/crates/openjoc-capi/include/openjoc.h
+index de6cce1..ec4efa1 100644
+--- a/crates/openjoc-capi/include/openjoc.h
++++ b/crates/openjoc-capi/include/openjoc.h
+@@ -254,6 +254,14 @@ void openjoc_decoder_destroy(openjoc_decoder *decoder);
+  * samples. Earlier returned timestamps stay unchanged. Later PTS must match
+  * sample-count continuation; an unrepresentable origin/expected PTS is rejected.
+  * Reset/flush/discontinuity clears the anchor. Stream-decoder rules differ. */
++/* Optional native-player fast path: the caller has already decoded the base
++ * E-AC-3 full-band PCM planes (L, R, C, Ls, Rs) with a fixed-point decoder.
++ * Each plane has the access unit's sample count; memory is borrowed only for
++ * this call. Metadata/JOC parsing and rendering remain inside OpenJOC. */
++openjoc_status openjoc_decoder_send_packet_with_base_pcm(openjoc_decoder *decoder, const uint8_t *data, size_t data_len,
++                                                        int64_t pts_samples, uint32_t flags,
++                                                        const float *const *base_channels, size_t base_channel_count,
++                                                        size_t sample_count);
+ openjoc_status openjoc_decoder_send_packet(openjoc_decoder *decoder, const uint8_t *data, size_t data_len, int64_t pts_samples, uint32_t flags);
+ /* An actual output PTS equal to OPENJOC_NO_PTS is unrepresentable in C:
+  * receive returns RENDER_ERROR without writing output and requires reset/flush. */
+diff --git a/crates/openjoc-capi/src/lib.rs b/crates/openjoc-capi/src/lib.rs
+index ff8e306..b777c08 100644
+--- a/crates/openjoc-capi/src/lib.rs
++++ b/crates/openjoc-capi/src/lib.rs
+@@ -1303,6 +1303,68 @@ pub extern "C" fn openjoc_decoder_send_packet(
+     }
+ }
+ 
++/// Sends one complete JOC access unit together with the externally decoded
++/// base full-band PCM planes. The native player decodes the E-AC-3 base bed
++/// with its fixed-point decoder and lets OpenJOC perform only metadata/JOC
++/// reconstruction and rendering. `base_channels` contains one borrowed f32
++/// plane per full-band base channel in canonical JOC order (L, R, C, Ls, Rs).
++#[unsafe(no_mangle)]
++pub extern "C" fn openjoc_decoder_send_packet_with_base_pcm(
++    decoder: *mut openjoc_decoder,
++    data: *const u8,
++    data_len: usize,
++    pts_samples: i64,
++    flags: u32,
++    base_channels: *const *const f32,
++    base_channel_count: usize,
++    sample_count: usize,
++) -> openjoc_status {
++    if decoder.is_null()
++        || data.is_null()
++        || data_len == 0
++        || base_channels.is_null()
++        || base_channel_count == 0
++        || sample_count == 0
++    {
++        return openjoc_status::OPENJOC_STATUS_INVALID_ARGUMENT;
++    }
++    let decoder = unsafe { &mut *decoder };
++    if decoder.poisoned {
++        return decoder_requires_reset(decoder);
++    }
++    let result = catch_unwind(AssertUnwindSafe(|| {
++        let bytes = unsafe { slice::from_raw_parts(data, data_len) };
++        let mut planes = Vec::with_capacity(base_channel_count);
++        for index in 0..base_channel_count {
++            let plane = unsafe { *base_channels.add(index) };
++            if plane.is_null() {
++                return Err(OpenJocError::InvalidPacket(format!(
++                    "base PCM plane {index} is null"
++                )));
++            }
++            planes.push(unsafe { slice::from_raw_parts(plane, sample_count) });
++        }
++        decoder.last_frame = None;
++        decoder
++            .session
++            .push_packet_with_base_pcm(
++                OpenJocPacket {
++                    data: bytes,
++                    pts_samples: (pts_samples != NO_PTS).then_some(pts_samples),
++                    discontinuity: flags & OPENJOC_PACKET_FLAG_DISCONTINUITY != 0,
++                    preroll: flags & OPENJOC_PACKET_FLAG_PREROLL != 0,
++                },
++                &planes,
++            )
++            .map(status)
++    }));
++    match result {
++        Ok(Ok(value)) => value,
++        Ok(Err(error)) => set_error(decoder, error),
++        Err(_) => panic_status(decoder),
++    }
++}
++
+ /// Receives one PCM frame. Returned pointers are valid until the next
+ /// send/receive/reset/destroy operation on this handle.
+ #[unsafe(no_mangle)]
 diff --git a/crates/openjoc-cli/src/joc_render.rs b/crates/openjoc-cli/src/joc_render.rs
 index 36eea56..0a92319 100644
 --- a/crates/openjoc-cli/src/joc_render.rs
@@ -597,10 +1060,52 @@ index e04347a..3e87453 100644
      ///
      /// The lower-level E-AC-3 assembler intentionally remains able to
 diff --git a/crates/openjoc-eac3/src/audio_block.rs b/crates/openjoc-eac3/src/audio_block.rs
-index cacd281..31650be 100644
+index cacd281..65ab5e9 100644
 --- a/crates/openjoc-eac3/src/audio_block.rs
 +++ b/crates/openjoc-eac3/src/audio_block.rs
-@@ -1407,11 +1407,12 @@ pub(crate) fn decode_audio_frame_pcm_with_policy_override_and_timing(
+@@ -11,7 +11,8 @@ use crate::dynamic_range::{
+     DynamicRangeControl, apply_dynamic_range_gains, effective_dynamic_range_gain,
+ };
+ use crate::mantissa::{
+-    MantissaDecodeTrace, MantissaGroupingState, decode_mantissas_with_state_and_trace,
++    MantissaDecodeTrace, MantissaGroupingState, decode_mantissas_valid,
++    decode_mantissas_with_state_and_trace,
+ };
+ use crate::rematrix::rematrix_channels;
+ use crate::transform::{
+@@ -25,6 +26,7 @@ use crate::{
+     decode_exponents, exponents_to_psd, integrate_psd, mantissa_quantizer, parse_audio_frame,
+     shift_mantissa, snr_offsets_are_zero, spx_subband_range, synthesize_spectral_extension,
+ };
++use crate::bit_allocation::compute_element_bap_active;
+ 
+ const ENHANCED_COUPLING_SUBBAND_MANTISSA: [usize; 23] = [
+     13, 19, 25, 31, 37, 49, 61, 73, 85, 97, 109, 121, 133, 145, 157, 169, 181, 193, 205, 217, 229,
+@@ -994,7 +996,6 @@ fn consume_audio_block_mantissas(
+                 None,
+                 zero_bap,
+             )?;
+-            let (baps, _) = active_baps_and_exponents(&information, baps)?;
+             if !consume_conventional_mantissas(
+                 bits,
+                 &mut grouping,
+@@ -1056,7 +1057,6 @@ fn consume_audio_block_mantissas(
+                     leaks,
+                     zero_bap,
+                 )?;
+-                let (baps, _) = active_baps_and_exponents(&information, baps)?;
+                 if !consume_conventional_mantissas(
+                     bits,
+                     &mut grouping,
+@@ -1110,7 +1110,6 @@ fn consume_audio_block_mantissas(
+                 None,
+                 zero_bap,
+             )?;
+-            let (baps, _) = active_baps_and_exponents(&information, baps)?;
+             if !consume_conventional_mantissas(
+                 bits,
+                 &mut grouping,
+@@ -1407,11 +1406,12 @@ pub(crate) fn decode_audio_frame_pcm_with_policy_override_and_timing(
      paired_dither: Option<&mut PairedDitherBank>,
      mut timing: Option<&mut Eac3DecodeStageTiming>,
  ) -> Result<DecodedAudioPcm, Eac3Error> {
@@ -618,7 +1123,19 @@ index cacd281..31650be 100644
      let blocks = decode_audio_blocks_until(
          bytes,
          dither_values,
-@@ -1730,7 +1731,7 @@ impl AudioPcmSynthesizer {
+@@ -1686,6 +1686,11 @@ impl AudioPcmSynthesizer {
+                 if let Some(timing) = timing.as_deref_mut() {
+                     timing.long_transforms += 1;
+                 }
++                if sink.is_none() && self.single_precision && crate::fast_drop_lfe_enabled() {
++                    lfe_output.extend(std::iter::repeat_n(0.0_f64, 256));
++                    previous_lfe_block_switch = false;
++                    continue;
++                }
+                 let coefficients = padded_transform_coefficients(lfe_coefficients)?;
+                 if let Some(sink) = sink.as_deref_mut() {
+                     let transform = Eac3DecodeStageTiming::measure(
+@@ -1730,7 +1735,7 @@ impl AudioPcmSynthesizer {
                                  &coefficients,
                                  &mut lfe_delay,
                                  false,
@@ -627,11 +1144,955 @@ index cacd281..31650be 100644
                              ))
                          },
                      )?;
+@@ -1907,7 +1912,7 @@ fn decode_audio_blocks_until(
+         }
+         let zero_bap = snr_offsets_are_zero(snr.coarse_code, &fine_codes)?;
+         let mut grouping = MantissaGroupingState::default();
+-        let channel_block = decode_channel_mantissas(
++        let mut channel_block = decode_channel_mantissas(
+             &mut bits,
+             &frame,
+             &prefix,
+@@ -1927,17 +1932,6 @@ fn decode_audio_blocks_until(
+             timing.as_deref_mut(),
+         )?;
+         let tools_start = timing.is_some().then(Instant::now);
+-        let channel_mantissas = if frame.bsi.audio_coding_mode == 2 {
+-            rematrix_channels(
+-                &channel_block.channel_mantissas,
+-                &prefix.rematrix_flags,
+-                prefix.coupling.as_ref(),
+-                prefix.spectral_extension.as_ref(),
+-            )?
+-        } else {
+-            channel_block.channel_mantissas.clone()
+-        };
+-        let channel_mantissas = channel_mantissas;
+         let primary_code = drc_override
+             .and_then(|override_value| override_value.primary.get(block_index).copied())
+             .or(state.dynamic_range);
+@@ -1953,19 +1947,44 @@ fn decode_audio_blocks_until(
+         let control = policy.dynamic_range_control();
+         let primary_gain = effective_dynamic_range_gain(control, primary_code, primary_compr);
+         let secondary_gain = effective_dynamic_range_gain(control, secondary_code, secondary_compr);
++        let dr_identity = if frame.bsi.audio_coding_mode == 0 {
++            primary_gain == 1.0 && secondary_gain == 1.0
++        } else {
++            primary_gain == 1.0
++        };
++        let channel_mantissas = if frame.bsi.audio_coding_mode == 2 {
++            rematrix_channels(
++                &channel_block.channel_mantissas,
++                &prefix.rematrix_flags,
++                prefix.coupling.as_ref(),
++                prefix.spectral_extension.as_ref(),
++            )?
++        } else if dr_identity {
++            std::mem::take(&mut channel_block.channel_mantissas)
++        } else {
++            channel_block.channel_mantissas.clone()
++        };
+         let channel_gains = if frame.bsi.audio_coding_mode == 0 {
+             vec![primary_gain, secondary_gain]
+         } else {
+             vec![primary_gain; channel_mantissas.len()]
+         };
+-        let mut channel_mantissas = apply_dynamic_range_gains(&channel_mantissas, &channel_gains)?;
+-        let coupling_mantissas = channel_block
+-            .coupling_mantissas
+-            .as_deref()
+-            .map(|mantissas| apply_dynamic_range_gains(&[mantissas.to_vec()], &[primary_gain]))
+-            .transpose()?
+-            .map(|mut values| values.pop().ok_or(Eac3Error::FrameSizeOverflow))
+-            .transpose()?;
++        let mut channel_mantissas = if dr_identity {
++            channel_mantissas
++        } else {
++            apply_dynamic_range_gains(&channel_mantissas, &channel_gains)?
++        };
++        let coupling_mantissas = if dr_identity {
++            channel_block.coupling_mantissas.take()
++        } else {
++            channel_block
++                .coupling_mantissas
++                .take()
++                .map(|mantissas| apply_dynamic_range_gains(&[mantissas], &[primary_gain]))
++                .transpose()?
++                .map(|mut values| values.pop().ok_or(Eac3Error::FrameSizeOverflow))
++                .transpose()?
++        };
+         let enhanced_coupling = match prefix.coupling.as_ref() {
+             Some(CouplingInformation::Enhanced(info)) => coupling_mantissas
+                 .as_deref()
+@@ -2012,12 +2031,15 @@ fn decode_audio_blocks_until(
+             paired_dither.is_some(),
+         )?;
+         let tools_start = timing.is_some().then(Instant::now);
+-        let lfe_mantissas = lfe_mantissas
+-            .as_deref()
+-            .map(|mantissas| apply_dynamic_range_gains(&[mantissas.to_vec()], &[primary_gain]))
+-            .transpose()?
+-            .map(|mut values| values.pop().ok_or(Eac3Error::FrameSizeOverflow))
+-            .transpose()?;
++        let lfe_mantissas = if dr_identity {
++            lfe_mantissas
++        } else {
++            lfe_mantissas
++                .map(|mantissas| apply_dynamic_range_gains(&[mantissas], &[primary_gain]))
++                .transpose()?
++                .map(|mut values| values.pop().ok_or(Eac3Error::FrameSizeOverflow))
++                .transpose()?
++        };
+         if let (Some(timing), Some(start)) = (timing.as_deref_mut(), tools_start) {
+             timing.coupling_rematrix_and_spx += start.elapsed();
+         }
+@@ -2058,14 +2080,21 @@ fn element_baps(
+     coupling_leaks: Option<(u8, u8)>,
+     zero_bap: bool,
+ ) -> Result<Vec<u8>, Eac3Error> {
+-    let exponents = full_exponents(information)?;
++    let start = information.start_mantissa;
++    let end = information.end_mantissa;
++    if start > end || information.decoded.len() != end.saturating_sub(start) {
++        return Err(Eac3Error::MantissaExponentLengthMismatch {
++            baps: end.saturating_sub(start),
++            exponents: information.decoded.len(),
++        });
++    }
+     if zero_bap {
+-        return Ok(vec![0; information.end_mantissa]);
++        return Ok(vec![0; end - start]);
+     }
+-    compute_element_bap(
+-        &exponents,
+-        information.start_mantissa,
+-        information.end_mantissa,
++    compute_element_bap_active(
++        &information.decoded,
++        start,
++        end,
+         parameter_codes,
+         fast_gain_code,
+         coarse_snr_code,
+@@ -2073,6 +2102,7 @@ fn element_baps(
+         fscod,
+         delta,
+         coupling_leaks,
++        false,
+     )
+ }
+ 
+@@ -2248,24 +2278,30 @@ fn high_efficiency_element_baps(
+     if let Some(retained) = retained {
+         return Ok(retained.hebaps.clone());
+     }
+-    let exponents = full_exponents(information)?;
+-    let baps = if zero_bap {
+-        vec![0; information.end_mantissa]
+-    } else {
+-        compute_high_efficiency_element_bap(
+-            &exponents,
+-            information.start_mantissa,
+-            information.end_mantissa,
+-            parameter_codes,
+-            fast_gain_code,
+-            coarse_snr_code,
+-            fine_snr_code,
+-            fscod,
+-            delta,
+-            coupling_leaks,
+-        )?
+-    };
+-    active_baps_and_exponents(information, baps).map(|(baps, _)| baps)
++    let start = information.start_mantissa;
++    let end = information.end_mantissa;
++    if start > end || information.decoded.len() != end.saturating_sub(start) {
++        return Err(Eac3Error::MantissaExponentLengthMismatch {
++            baps: end.saturating_sub(start),
++            exponents: information.decoded.len(),
++        });
++    }
++    if zero_bap {
++        return Ok(vec![0; end - start]);
++    }
++    compute_element_bap_active(
++        &information.decoded,
++        start,
++        end,
++        parameter_codes,
++        fast_gain_code,
++        coarse_snr_code,
++        fine_snr_code,
++        fscod,
++        delta,
++        coupling_leaks,
++        true,
++    )
+ }
+ 
+ fn decode_aht_values(
+@@ -2329,31 +2365,42 @@ fn decode_element_mantissas(
+     grouping: &mut MantissaGroupingState,
+     trace: Option<&mut MantissaDecodeTrace>,
+ ) -> Result<Vec<f64>, Eac3Error> {
+-    let dither_flags = vec![dither; baps.len()];
+-    let needed = if dither {
+-        baps.iter().filter(|bap| **bap == 0).count()
+-    } else {
+-        0
+-    };
+-    let end = dither_index
+-        .checked_add(needed)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
+-    let values = dither_values
+-        .get(*dither_index..end)
+-        .ok_or(Eac3Error::MissingDitherValue {
+-            index: *dither_index,
+-        })?;
+-    let decoded = decode_mantissas_with_state_and_trace(
++    if let Some(trace) = trace {
++        let dither_flags = vec![dither; baps.len()];
++        let needed = if dither {
++            baps.iter().filter(|bap| **bap == 0).count()
++        } else {
++            0
++        };
++        let end = dither_index
++            .checked_add(needed)
++            .ok_or(Eac3Error::FrameSizeOverflow)?;
++        let values = dither_values
++            .get(*dither_index..end)
++            .ok_or(Eac3Error::MissingDitherValue {
++                index: *dither_index,
++            })?;
++        let decoded = decode_mantissas_with_state_and_trace(
++            bits,
++            baps,
++            exponents,
++            &dither_flags,
++            values,
++            grouping,
++            Some(trace),
++        )?;
++        *dither_index = end;
++        return Ok(decoded);
++    }
++    decode_mantissas_valid(
+         bits,
+         baps,
+         exponents,
+-        &dither_flags,
+-        values,
++        dither,
++        dither_values,
++        dither_index,
+         grouping,
+-        trace,
+-    )?;
+-    *dither_index = end;
+-    Ok(decoded)
++    )
+ }
+ 
+ fn mantissa_error_context(
+@@ -2704,7 +2751,7 @@ fn decode_channel_mantissas(
+                     )
+                 },
+             )?;
+-            let (baps, exponents) = active_baps_and_exponents(&information, baps)?;
++            let exponents = information.decoded.clone();
+             let dither = *prefix
+                 .dither
+                 .get(channel)
+@@ -2874,8 +2921,7 @@ fn decode_channel_mantissas(
+                         )
+                     },
+                 )?;
+-                let (baps, exponents) = active_baps_and_exponents(&information, baps)?;
+-                let dither_flags = vec![false; baps.len()];
++                let exponents = information.decoded.clone();
+                 let mantissa_start_offset_bits = frame_bits
+                     .checked_sub(bits.bits_remaining())
+                     .ok_or(Eac3Error::FrameSizeOverflow)?;
+@@ -2902,15 +2948,29 @@ fn decode_channel_mantissas(
+                     timing.as_deref_mut(),
+                     |timing| &mut timing.mantissa_unpack_and_dequantization,
+                     || {
+-                        decode_mantissas_with_state_and_trace(
+-                            bits,
+-                            &baps,
+-                            &exponents,
+-                            &dither_flags,
+-                            &[],
+-                            grouping,
+-                            element_trace.as_mut(),
+-                        )
++                        if element_trace.is_some() {
++                            let dither_flags = vec![false; baps.len()];
++                            decode_mantissas_with_state_and_trace(
++                                bits,
++                                &baps,
++                                &exponents,
++                                &dither_flags,
++                                &[],
++                                grouping,
++                                element_trace.as_mut(),
++                            )
++                        } else {
++                            let mut dither_index = 0_usize;
++                            decode_mantissas_valid(
++                                bits,
++                                &baps,
++                                &exponents,
++                                false,
++                                &[],
++                                &mut dither_index,
++                                grouping,
++                            )
++                        }
+                         .map_err(|error| {
+                             mantissa_error_context(
+                                 error,
+@@ -3047,8 +3107,7 @@ fn decode_lfe_mantissas(
+                 )
+             },
+         )?;
+-        let (baps, exponents) = active_baps_and_exponents(&information, baps)?;
+-        let dither_flags = vec![false; baps.len()];
++        let exponents = information.decoded.clone();
+         let mantissa_start_offset_bits = frame_bits
+             .checked_sub(bits.bits_remaining())
+             .ok_or(Eac3Error::FrameSizeOverflow)?;
+@@ -3074,15 +3133,29 @@ fn decode_lfe_mantissas(
+             timing,
+             |timing| &mut timing.mantissa_unpack_and_dequantization,
+             || {
+-                decode_mantissas_with_state_and_trace(
+-                    bits,
+-                    &baps,
+-                    &exponents,
+-                    &dither_flags,
+-                    &[],
+-                    grouping,
+-                    element_trace.as_mut(),
+-                )
++                if element_trace.is_some() {
++                    let dither_flags = vec![false; baps.len()];
++                    decode_mantissas_with_state_and_trace(
++                        bits,
++                        &baps,
++                        &exponents,
++                        &dither_flags,
++                        &[],
++                        grouping,
++                        element_trace.as_mut(),
++                    )
++                } else {
++                    let mut dither_index = 0_usize;
++                    decode_mantissas_valid(
++                        bits,
++                        &baps,
++                        &exponents,
++                        false,
++                        &[],
++                        &mut dither_index,
++                        grouping,
++                    )
++                }
+                 .map_err(|error| {
+                     mantissa_error_context(
+                         error,
+diff --git a/crates/openjoc-eac3/src/bit_allocation.rs b/crates/openjoc-eac3/src/bit_allocation.rs
+index 945b873..886c2f8 100644
+--- a/crates/openjoc-eac3/src/bit_allocation.rs
++++ b/crates/openjoc-eac3/src/bit_allocation.rs
+@@ -84,6 +84,24 @@ const BIT_ALLOCATION_BANDS: [BitAllocationBand; 50] = [
+     },
+ ];
+ 
++const fn build_bin_to_band() -> [u8; 253] {
++    let mut map = [0_u8; 253];
++    let mut band = 0_usize;
++    while band < BIT_ALLOCATION_BANDS.len() {
++        let start = BIT_ALLOCATION_BANDS[band].start as usize;
++        let end = start + BIT_ALLOCATION_BANDS[band].size as usize;
++        let mut bin = start;
++        while bin < end && bin < 253 {
++            map[bin] = band as u8;
++            bin += 1;
++        }
++        band += 1;
++    }
++    map
++}
++
++const BIN_TO_BAND: [u8; 253] = build_bin_to_band();
++
+ const BIT_ALLOCATION_POINTERS: [u8; 64] = [
+     0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9,
+     10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14,
+@@ -180,6 +198,25 @@ const LOG_ADDITION_TABLE: [[i16; 10]; 26] = [
+     ],
+ ];
+ 
++const fn build_log_addition_flat() -> [i16; 256] {
++    let mut flat = [0_i16; 256];
++    let mut a = 0_usize;
++    while a < 26 {
++        let mut b = 0_usize;
++        while b < 10 {
++            let index = a * 10 + b;
++            if index < 256 {
++                flat[index] = LOG_ADDITION_TABLE[a][b];
++            }
++            b += 1;
++        }
++        a += 1;
++    }
++    flat
++}
++
++const LOG_ADDITION_FLAT: [i16; 256] = build_log_addition_flat();
++
+ /// One row of TS 102 366 Table 6.12.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub struct BitAllocationBand {
+@@ -206,11 +243,12 @@ pub struct FixedBitAllocationParameters {
+ /// difference between the operands. This implementation therefore computes
+ /// `c = a - b`, addresses Table 6.14 with `min(abs(c) >> 1, 255)`, and adds
+ /// the table value to the larger operand.
++#[inline]
+ #[must_use]
+ pub fn log_add(a: i16, b: i16) -> i16 {
+     let difference = i32::from(a) - i32::from(b);
+     let address = usize::try_from((difference.abs() >> 1).min(255)).unwrap_or(255);
+-    let correction = LOG_ADDITION_TABLE[address / 10][address % 10];
++    let correction = LOG_ADDITION_FLAT[address];
+     if difference >= 0 {
+         a.saturating_add(correction)
+     } else {
+@@ -228,37 +266,37 @@ pub fn log_add(a: i16, b: i16) -> i16 {
+ /// # Errors
+ /// Returns [`Eac3Error::InvalidPsdRange`] when the interval is empty, extends
+ /// beyond the Table 6.12 audio-bin domain, or is not present in `psd`.
+-pub fn integrate_psd(psd: &[i16], start: usize, end: usize) -> Result<Vec<i16>, Eac3Error> {
++fn integrate_psd_into(
++    psd: &[i16],
++    start: usize,
++    end: usize,
++    integrated: &mut [i16; 50],
++) -> Result<(), Eac3Error> {
+     if start >= end || end > 253 || end > psd.len() {
+         return Err(Eac3Error::InvalidPsdRange { start, end });
+     }
+-    let first_band = usize::from(bit_allocation_band_for_bin(
+-        u16::try_from(start).map_err(|_| Eac3Error::InvalidPsdRange { start, end })?,
+-    )?);
+-    let mut integrated = vec![0_i16; BIT_ALLOCATION_BANDS.len()];
++    integrated.fill(0);
+     let mut bin = start;
+-    let mut band = first_band;
++    let mut band = usize::from(BIN_TO_BAND[start]);
+     while bin < end {
+-        let definition = BIT_ALLOCATION_BANDS
+-            .get(band)
+-            .ok_or(Eac3Error::InvalidPsdRange { start, end })?;
++        let definition = BIT_ALLOCATION_BANDS[band];
+         let last_bin = (usize::from(definition.start) + usize::from(definition.size)).min(end);
+-        let mut value = *psd
+-            .get(bin)
+-            .ok_or(Eac3Error::InvalidPsdRange { start, end })?;
++        let mut value = psd[bin];
+         bin += 1;
+         while bin < last_bin {
+-            value = log_add(
+-                value,
+-                *psd.get(bin)
+-                    .ok_or(Eac3Error::InvalidPsdRange { start, end })?,
+-            );
++            value = log_add(value, psd[bin]);
+             bin += 1;
+         }
+         integrated[band] = value;
+         band += 1;
+     }
+-    Ok(integrated)
++    Ok(())
++}
++
++pub fn integrate_psd(psd: &[i16], start: usize, end: usize) -> Result<Vec<i16>, Eac3Error> {
++    let mut integrated = [0_i16; 50];
++    integrate_psd_into(psd, start, end, &mut integrated)?;
++    Ok(integrated.to_vec())
+ }
+ 
+ /// Returns one normative bit-allocation band by band number.
+@@ -280,14 +318,15 @@ pub fn bit_allocation_band(index: u8) -> Result<BitAllocationBand, Eac3Error> {
+ /// # Errors
+ /// Returns [`Eac3Error::InvalidBitAllocationTableIndex`] for bins above 252.
+ pub fn bit_allocation_band_for_bin(bin: u16) -> Result<u8, Eac3Error> {
+-    BIT_ALLOCATION_BANDS
+-        .iter()
+-        .position(|band| bin >= band.start && bin < band.start + u16::from(band.size))
+-        .and_then(|index| u8::try_from(index).ok())
+-        .ok_or(Eac3Error::InvalidBitAllocationTableIndex {
++    let index = usize::from(bin);
++    if index < BIN_TO_BAND.len() {
++        Ok(BIN_TO_BAND[index])
++    } else {
++        Err(Eac3Error::InvalidBitAllocationTableIndex {
+             table: "bin",
+             actual: bin,
+         })
++    }
+ }
+ 
+ /// Maps a clamped six-bit address through TS 102 366 Table 6.16.
+@@ -467,14 +506,13 @@ pub fn compute_element_bap(
+         Some(delta) => apply_delta_bit_allocation(&mask, delta)?,
+         None => mask,
+     };
+-    compute_bap_with_pointer(
++    compute_bap_with_pointer::<false>(
+         &psd,
+         &mask,
+         start,
+         end,
+         snr_offset(coarse_snr_code, fine_snr_code)?,
+         parameters.floor,
+-        bit_allocation_pointer,
+     )
+ }
+ 
+@@ -527,14 +565,13 @@ pub fn compute_high_efficiency_element_bap(
+         Some(delta) => apply_delta_bit_allocation(&mask, delta)?,
+         None => mask,
+     };
+-    compute_bap_with_pointer(
++    compute_bap_with_pointer::<true>(
+         &psd,
+         &mask,
+         start,
+         end,
+         snr_offset(coarse_snr_code, fine_snr_code)?,
+         parameters.floor,
+-        high_efficiency_bit_allocation_pointer,
+     )
+ }
+ 
+@@ -560,6 +597,7 @@ fn table_value<const N: usize>(
+ /// the surrounding structure and the V1.3.1/V1.4.1 pseudocode therefore leave
+ /// a documented specification ambiguity. OpenJOC uses the only structured
+ /// branch interpretation, while retaining this note for a future corrigendum.
++#[inline]
+ #[must_use]
+ pub fn calc_lowcomp(a: i16, b0: i16, b1: i16, bin: usize) -> i16 {
+     let value = if bin < 7 {
+@@ -611,19 +649,20 @@ fn active_band_range(
+ /// beginning in band zero. `Some((fastleak, slowleak))` selects the coupling
+ /// path and supplies its clause 6.2.2.1 leak initialization values. The result
+ /// is a 50-band array with inactive entries left at zero.
+-pub fn compute_excitation(
++fn compute_excitation_into(
+     psd: &[i16],
+     bndpsd: &[i16],
+     start: usize,
+     end: usize,
+     parameters: FixedBitAllocationParameters,
+     initial_leaks: Option<(i16, i16)>,
+-) -> Result<Vec<i16>, Eac3Error> {
++    excite: &mut [i16; 50],
++) -> Result<(), Eac3Error> {
+     let (bndstrt, bndend) = active_band_range(start, end, psd.len(), bndpsd.len())?;
+     if bndpsd.len() < 50 {
+         return Err(Eac3Error::InvalidPsdRange { start, end });
+     }
+-    let mut excite = vec![0_i16; 50];
++    excite.fill(0);
+     if let Some((mut fastleak, mut slowleak)) = initial_leaks {
+         for bin in bndstrt..bndend {
+             fastleak = fastleak.saturating_sub(parameters.fast_decay);
+@@ -632,7 +671,7 @@ pub fn compute_excitation(
+             slowleak = slowleak.max(bndpsd[bin].saturating_sub(parameters.slow_gain));
+             excite[bin] = fastleak.max(slowleak);
+         }
+-        return Ok(excite);
++        return Ok(());
+     }
+     if bndstrt != 0 || bndend < 7 {
+         return Err(Eac3Error::InvalidPsdRange { start, end });
+@@ -684,47 +723,72 @@ pub fn compute_excitation(
+             .max(bndpsd[bin].saturating_sub(parameters.slow_gain));
+         excite[bin] = fastleak.max(slowleak);
+     }
+-    Ok(excite)
++    Ok(())
++}
++
++pub fn compute_excitation(
++    psd: &[i16],
++    bndpsd: &[i16],
++    start: usize,
++    end: usize,
++    parameters: FixedBitAllocationParameters,
++    initial_leaks: Option<(i16, i16)>,
++) -> Result<Vec<i16>, Eac3Error> {
++    let mut excite = [0_i16; 50];
++    compute_excitation_into(
++        psd,
++        bndpsd,
++        start,
++        end,
++        parameters,
++        initial_leaks,
++        &mut excite,
++    )?;
++    Ok(excite.to_vec())
+ }
+ 
+ /// Computes TS 102 366 clause 6.2.2.5's 50-band masking curve.
+-pub fn compute_masking_curve(
++fn compute_masking_curve_into(
+     bndpsd: &[i16],
+     excite: &[i16],
+     start: usize,
+     end: usize,
+     fscod: u8,
+     dbknee: i16,
+-) -> Result<Vec<i16>, Eac3Error> {
++    mask: &mut [i16; 50],
++) -> Result<(), Eac3Error> {
+     let (bndstrt, bndend) = active_band_range(start, end, 253, bndpsd.len())?;
+     if excite.len() < bndend {
+         return Err(Eac3Error::InvalidPsdRange { start, end });
+     }
++    const HEARING_48K: [i16; 50] = [
++        0x04d0, 0x04d0, 0x0440, 0x0400, 0x03e0, 0x03c0, 0x03b0, 0x03b0, 0x03a0, 0x03a0, 0x03a0,
++        0x03a0, 0x03a0, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0370, 0x0370, 0x0360, 0x0360,
++        0x0350, 0x0350, 0x0340, 0x0340, 0x0330, 0x0320, 0x0310, 0x0300, 0x02f0, 0x02f0, 0x02f0,
++        0x02f0, 0x0300, 0x0310, 0x0340, 0x0390, 0x03e0, 0x0420, 0x0460, 0x0490, 0x04a0, 0x0460,
++        0x0440, 0x0440, 0x0520, 0x0800, 0x0840, 0x0840,
++    ];
++    const HEARING_44K: [i16; 50] = [
++        0x04f0, 0x04f0, 0x0460, 0x0410, 0x03e0, 0x03d0, 0x03c0, 0x03b0, 0x03b0, 0x03a0, 0x03a0,
++        0x03a0, 0x03a0, 0x03a0, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0380, 0x0370, 0x0370,
++        0x0360, 0x0360, 0x0350, 0x0350, 0x0340, 0x0340, 0x0320, 0x0310, 0x0300, 0x02f0, 0x02f0,
++        0x02f0, 0x02f0, 0x0300, 0x0320, 0x0350, 0x0390, 0x03e0, 0x0420, 0x0450, 0x04a0, 0x0490,
++        0x0460, 0x0440, 0x0480, 0x0630, 0x0840, 0x0840,
++    ];
++    const HEARING_32K: [i16; 50] = [
++        0x0580, 0x0580, 0x04b0, 0x0450, 0x0420, 0x03f0, 0x03e0, 0x03d0, 0x03c0, 0x03b0, 0x03b0,
++        0x03b0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x0390, 0x0390,
++        0x0390, 0x0390, 0x0380, 0x0380, 0x0380, 0x0370, 0x0360, 0x0350, 0x0340, 0x0330, 0x0320,
++        0x0310, 0x0300, 0x02f0, 0x02f0, 0x02f0, 0x0300, 0x0310, 0x0330, 0x0350, 0x03c0, 0x0410,
++        0x0470, 0x04a0, 0x0460, 0x0440, 0x0450, 0x04e0,
++    ];
+     let hearing = match fscod {
+-        0 => [
+-            0x04d0, 0x04d0, 0x0440, 0x0400, 0x03e0, 0x03c0, 0x03b0, 0x03b0, 0x03a0, 0x03a0, 0x03a0,
+-            0x03a0, 0x03a0, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0370, 0x0370, 0x0360, 0x0360,
+-            0x0350, 0x0350, 0x0340, 0x0340, 0x0330, 0x0320, 0x0310, 0x0300, 0x02f0, 0x02f0, 0x02f0,
+-            0x02f0, 0x0300, 0x0310, 0x0340, 0x0390, 0x03e0, 0x0420, 0x0460, 0x0490, 0x04a0, 0x0460,
+-            0x0440, 0x0440, 0x0520, 0x0800, 0x0840, 0x0840,
+-        ],
+-        1 => [
+-            0x04f0, 0x04f0, 0x0460, 0x0410, 0x03e0, 0x03d0, 0x03c0, 0x03b0, 0x03b0, 0x03a0, 0x03a0,
+-            0x03a0, 0x03a0, 0x03a0, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0380, 0x0370, 0x0370,
+-            0x0360, 0x0360, 0x0350, 0x0350, 0x0340, 0x0340, 0x0320, 0x0310, 0x0300, 0x02f0, 0x02f0,
+-            0x02f0, 0x02f0, 0x0300, 0x0320, 0x0350, 0x0390, 0x03e0, 0x0420, 0x0450, 0x04a0, 0x0490,
+-            0x0460, 0x0440, 0x0480, 0x0630, 0x0840, 0x0840,
+-        ],
+-        2 => [
+-            0x0580, 0x0580, 0x04b0, 0x0450, 0x0420, 0x03f0, 0x03e0, 0x03d0, 0x03c0, 0x03b0, 0x03b0,
+-            0x03b0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x0390, 0x0390,
+-            0x0390, 0x0390, 0x0380, 0x0380, 0x0380, 0x0370, 0x0360, 0x0350, 0x0340, 0x0330, 0x0320,
+-            0x0310, 0x0300, 0x02f0, 0x02f0, 0x02f0, 0x0300, 0x0310, 0x0330, 0x0350, 0x03c0, 0x0410,
+-            0x0470, 0x04a0, 0x0460, 0x0440, 0x0450, 0x04e0,
+-        ],
++        0 => &HEARING_48K,
++        1 => &HEARING_44K,
++        2 => &HEARING_32K,
+         _ => return Err(Eac3Error::ReservedSampleRate),
+     };
+-    let mut mask = vec![0_i16; 50];
++    mask.fill(0);
+     for band in bndstrt..bndend {
+         let knee = if bndpsd[band] < dbknee {
+             (i32::from(dbknee) - i32::from(bndpsd[band])) >> 2
+@@ -734,7 +798,20 @@ pub fn compute_masking_curve(
+         let value = i32::from(excite[band]) + knee;
+         mask[band] = i16::try_from(value.max(i32::from(hearing[band]))).unwrap_or(i16::MAX);
+     }
+-    Ok(mask)
++    Ok(())
++}
++
++pub fn compute_masking_curve(
++    bndpsd: &[i16],
++    excite: &[i16],
++    start: usize,
++    end: usize,
++    fscod: u8,
++    dbknee: i16,
++) -> Result<Vec<i16>, Eac3Error> {
++    let mut mask = [0_i16; 50];
++    compute_masking_curve_into(bndpsd, excite, start, end, fscod, dbknee, &mut mask)?;
++    Ok(mask.to_vec())
+ }
+ 
+ impl crate::DeltaBitAllocationSegment {
+@@ -791,6 +868,34 @@ pub fn apply_delta_bit_allocation(
+     Ok(adjusted)
+ }
+ 
++fn apply_delta_bit_allocation_into(
++    mask: &mut [i16; 50],
++    delta: &crate::DeltaBitAllocationElement,
++) -> Result<(), Eac3Error> {
++    if delta.strategy == 2 {
++        return Ok(());
++    }
++    if delta.strategy != 1 {
++        return Err(Eac3Error::InvalidDeltaBitAllocationStrategy {
++            actual: delta.strategy,
++        });
++    }
++    let mut previous_end = 0;
++    for segment in &delta.segments {
++        let bands = segment.band_range(previous_end)?;
++        previous_end = bands.end;
++        let delta_value = if segment.delta >= 4 {
++            (i16::from(segment.delta) - 3) << 7
++        } else {
++            (i16::from(segment.delta) - 4) << 7
++        };
++        for value in &mut mask[bands] {
++            *value = value.saturating_add(delta_value);
++        }
++    }
++    Ok(())
++}
++
+ /// Computes the clause 6.2.2.7 conventional `bap[]` array.
+ pub fn compute_bap(
+     psd: &[i16],
+@@ -800,15 +905,7 @@ pub fn compute_bap(
+     snroffset: i16,
+     floor: i16,
+ ) -> Result<Vec<u8>, Eac3Error> {
+-    compute_bap_with_pointer(
+-        psd,
+-        mask,
+-        start,
+-        end,
+-        snroffset,
+-        floor,
+-        bit_allocation_pointer,
+-    )
++    compute_bap_with_pointer::<false>(psd, mask, start, end, snroffset, floor)
+ }
+ 
+ /// Computes the clause E.2.4.3.1 high-efficiency `hebap[]` array.
+@@ -829,31 +926,47 @@ pub fn compute_high_efficiency_bap(
+     snroffset: i16,
+     floor: i16,
+ ) -> Result<Vec<u8>, Eac3Error> {
+-    compute_bap_with_pointer(
+-        psd,
+-        mask,
+-        start,
+-        end,
+-        snroffset,
+-        floor,
+-        high_efficiency_bit_allocation_pointer,
+-    )
++    compute_bap_with_pointer::<true>(psd, mask, start, end, snroffset, floor)
+ }
+ 
+-fn compute_bap_with_pointer(
++fn compute_bap_with_pointer<const HIGH_EFFICIENCY: bool>(
+     psd: &[i16],
+     mask: &[i16],
+     start: usize,
+     end: usize,
+     snroffset: i16,
+     floor: i16,
+-    pointer: fn(u8) -> Result<u8, Eac3Error>,
+ ) -> Result<Vec<u8>, Eac3Error> {
+     let (bndstrt, bndend) = active_band_range(start, end, psd.len(), mask.len())?;
+     if mask.len() < 50 {
+         return Err(Eac3Error::InvalidPsdRange { start, end });
+     }
+     let mut bap = vec![0_u8; psd.len()];
++    compute_bap_into::<HIGH_EFFICIENCY>(
++        psd,
++        mask,
++        start,
++        end,
++        bndstrt,
++        bndend,
++        snroffset,
++        floor,
++        &mut bap,
++    )?;
++    Ok(bap)
++}
++
++fn compute_bap_into<const HIGH_EFFICIENCY: bool>(
++    psd: &[i16],
++    mask: &[i16],
++    start: usize,
++    end: usize,
++    bndstrt: usize,
++    bndend: usize,
++    snroffset: i16,
++    floor: i16,
++    bap: &mut [u8],
++) -> Result<(), Eac3Error> {
+     let mut bin = start;
+     for band in bndstrt..bndend {
+         let mut adjusted = i32::from(mask[band]) - i32::from(snroffset) - i32::from(floor);
+@@ -861,14 +974,129 @@ fn compute_bap_with_pointer(
+             adjusted = 0;
+         }
+         adjusted = (adjusted & 0x1fe0) + i32::from(floor);
+-        let last = (usize::from(bit_allocation_band(band as u8)?.start)
+-            + usize::from(bit_allocation_band(band as u8)?.size))
+-        .min(end);
++        let definition = BIT_ALLOCATION_BANDS[band];
++        let last = (usize::from(definition.start) + usize::from(definition.size)).min(end);
+         while bin < last {
+-            let address = ((i32::from(psd[bin]) - adjusted) >> 5).clamp(0, 63) as u8;
+-            bap[bin] = pointer(address)?;
++            let address = ((i32::from(psd[bin]) - adjusted) >> 5).clamp(0, 63) as usize;
++            bap[bin] = if HIGH_EFFICIENCY {
++                HIGH_EFFICIENCY_BIT_ALLOCATION_POINTERS[address]
++            } else {
++                BIT_ALLOCATION_POINTERS[address]
++            };
+             bin += 1;
+         }
+     }
+-    Ok(bap)
++    Ok(())
++}
++
++/// Computes the active conventional bap slice directly from decoded E-AC-3
++/// exponents without the temporary full-length vectors used by the public
++/// reference helper.
++pub(crate) fn compute_element_bap_active(
++    exponents: &[u8],
++    start: usize,
++    end: usize,
++    parameter_codes: crate::BitAllocationParameters,
++    fast_gain_code: u8,
++    coarse_snr_code: u8,
++    fine_snr_code: u8,
++    fscod: u8,
++    delta: Option<&crate::DeltaBitAllocationElement>,
++    coupling_leaks: Option<(u8, u8)>,
++    high_efficiency: bool,
++) -> Result<Vec<u8>, Eac3Error> {
++    let expected = end.saturating_sub(start);
++    if start > end || exponents.len() != expected {
++        return Err(Eac3Error::MantissaExponentLengthMismatch {
++            baps: expected,
++            exponents: exponents.len(),
++        });
++    }
++    if start >= end || end > 253 {
++        return Err(Eac3Error::InvalidPsdRange { start, end });
++    }
++    let mut psd = [0_i16; 253];
++    for (offset, &exponent) in exponents.iter().enumerate() {
++        if exponent > 24 {
++            return Err(Eac3Error::ExponentOutOfRange {
++                actual: i16::from(exponent),
++            });
++        }
++        psd[start + offset] = 3_072 - (i16::from(exponent) << 7);
++    }
++    let mut bndpsd = [0_i16; 50];
++    integrate_psd_into(&psd[..end], start, end, &mut bndpsd)?;
++    let parameters = decode_bit_allocation_parameters(parameter_codes, fast_gain_code)?;
++    let initial_leaks = coupling_leaks
++        .map(|(fast_code, slow_code)| {
++            if fast_code > 7 {
++                return Err(Eac3Error::InvalidBitAllocationParameterCode {
++                    parameter: "coupling fast leak",
++                    actual: fast_code,
++                });
++            }
++            if slow_code > 7 {
++                return Err(Eac3Error::InvalidBitAllocationParameterCode {
++                    parameter: "coupling slow leak",
++                    actual: slow_code,
++                });
++            }
++            Ok((
++                (i16::from(fast_code) << 8) + 768,
++                (i16::from(slow_code) << 8) + 768,
++            ))
++        })
++        .transpose()?;
++    let mut excite = [0_i16; 50];
++    compute_excitation_into(
++        &psd[..end],
++        &bndpsd,
++        start,
++        end,
++        parameters,
++        initial_leaks,
++        &mut excite,
++    )?;
++    let mut mask = [0_i16; 50];
++    compute_masking_curve_into(
++        &bndpsd,
++        &excite,
++        start,
++        end,
++        fscod,
++        parameters.db_per_bit,
++        &mut mask,
++    )?;
++    if let Some(delta) = delta {
++        apply_delta_bit_allocation_into(&mut mask, delta)?;
++    }
++    let (bndstrt, bndend) = active_band_range(start, end, end, 50)?;
++    let mut bap = [0_u8; 253];
++    let snroffset = snr_offset(coarse_snr_code, fine_snr_code)?;
++    if high_efficiency {
++        compute_bap_into::<true>(
++            &psd[..end],
++            &mask,
++            start,
++            end,
++            bndstrt,
++            bndend,
++            snroffset,
++            parameters.floor,
++            &mut bap,
++        )?;
++    } else {
++        compute_bap_into::<false>(
++            &psd[..end],
++            &mask,
++            start,
++            end,
++            bndstrt,
++            bndend,
++            snroffset,
++            parameters.floor,
++            &mut bap,
++        )?;
++    }
++    Ok(bap[start..end].to_vec())
+ }
 diff --git a/crates/openjoc-eac3/src/lib.rs b/crates/openjoc-eac3/src/lib.rs
-index 4957bfb..9693516 100644
+index 4957bfb..3870adb 100644
 --- a/crates/openjoc-eac3/src/lib.rs
 +++ b/crates/openjoc-eac3/src/lib.rs
-@@ -48,6 +48,11 @@ mod transform;
+@@ -48,6 +48,16 @@ mod transform;
  
  use ac3::validate_ac3_crc;
  
@@ -640,10 +2101,15 @@ index 4957bfb..9693516 100644
 +    *FAST.get_or_init(|| std::env::var_os("OPENJOC_FAST_DSP").is_some())
 +}
 +
++pub(crate) fn fast_drop_lfe_enabled() -> bool {
++    static DROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *DROP.get_or_init(|| std::env::var_os("OPENJOC_DROP_LFE").is_some())
++}
++
  pub use access_unit::{
      ChannelLocation, DecodedAccessUnitPcm, DecodedJocAccessUnitPcm, JocAccessUnitPcmDecoder,
      JocAccessUnitProfile, inspect_channel_locations, inspect_programme_channels,
-@@ -1224,7 +1229,6 @@ fn parse_ac3_header_reader(bits: &mut BitReader<'_>) -> Result<SyncframeHeader,
+@@ -1224,7 +1234,6 @@ fn parse_ac3_header_reader(bits: &mut BitReader<'_>) -> Result<SyncframeHeader,
      };
      let frame_size_code = read_u8(bits, 6)?;
      let bitstream_id = read_u8(bits, 5)?;
@@ -651,7 +2117,7 @@ index 4957bfb..9693516 100644
      let frame_words = FRAME_SIZE_WORDS
          .get(usize::from(frame_size_code))
          .and_then(|sizes| sizes.get(usize::from(sample_rate_code)))
-@@ -1310,9 +1314,6 @@ pub fn parse_bsi(bytes: &[u8]) -> Result<BitstreamInformation, Eac3Error> {
+@@ -1310,9 +1319,6 @@ pub fn parse_bsi(bytes: &[u8]) -> Result<BitstreamInformation, Eac3Error> {
          });
      }
      let mut bits = BitReader::new(&bytes[..header.frame_size]);
@@ -661,7 +2127,7 @@ index 4957bfb..9693516 100644
      if header.stream_type == StreamType::LegacyIndependent {
          parse_ac3_bsi_reader(&mut bits)
      } else {
-@@ -1402,7 +1403,6 @@ fn parse_ac3_bsi_reader(bits: &mut BitReader<'_>) -> Result<BitstreamInformation
+@@ -1402,7 +1408,6 @@ fn parse_ac3_bsi_reader(bits: &mut BitReader<'_>) -> Result<BitstreamInformation
      } else {
          None
      };
@@ -669,7 +2135,7 @@ index 4957bfb..9693516 100644
      let map_center = |code: u8| match code {
          0 => 4,
          1 => 5,
-@@ -1443,16 +1443,7 @@ fn parse_ac3_bsi_reader(bits: &mut BitReader<'_>) -> Result<BitstreamInformation
+@@ -1443,16 +1448,7 @@ fn parse_ac3_bsi_reader(bits: &mut BitReader<'_>) -> Result<BitstreamInformation
      })
  }
  
@@ -686,7 +2152,7 @@ index 4957bfb..9693516 100644
      let (header, num_blocks_code) = parse_header_reader(bits)?;
      let acmod = read_u8(bits, 3)?;
      let lfe_on = bits.read_bit()?;
-@@ -1471,23 +1462,19 @@ fn parse_bsi_reader(bits: &mut BitReader<'_>) -> Result<(BitstreamInformation, u
+@@ -1471,23 +1467,19 @@ fn parse_bsi_reader(bits: &mut BitReader<'_>) -> Result<(BitstreamInformation, u
      } else {
          None
      };
@@ -710,7 +2176,7 @@ index 4957bfb..9693516 100644
      if header.stream_type == StreamType::ConvertedIndependent {
          let block_id = num_blocks_code == 3 || bits.read_bit()?;
          if block_id {
-@@ -1504,7 +1491,6 @@ fn parse_bsi_reader(bits: &mut BitReader<'_>) -> Result<(BitstreamInformation, u
+@@ -1504,7 +1496,6 @@ fn parse_bsi_reader(bits: &mut BitReader<'_>) -> Result<(BitstreamInformation, u
      } else {
          None
      };
@@ -718,15 +2184,88 @@ index 4957bfb..9693516 100644
      Ok((
          BitstreamInformation {
              header,
-@@ -2765,7 +2751,16 @@ fn parse_joc_access_unit_impl(
+@@ -2506,9 +2497,28 @@ pub fn extract_auxdata(frame: &[u8]) -> Result<Option<AuxiliaryData>, Eac3Error>
+         .ok_or(Eac3Error::FrameSizeOverflow)?
+         / 8;
+     let mut bytes = vec![0_u8; byte_len];
+-    for index in 0..declared {
+-        if bit_at(frame, start + index) {
+-            bytes[index / 8] |= 1 << (7 - index % 8);
++    if byte_len > 0 {
++        let start_byte = start / 8;
++        let bit_offset = start % 8;
++        if bit_offset == 0 {
++            let end_byte = start_byte + byte_len;
++            let source = frame.get(start_byte..end_byte).ok_or(Eac3Error::TruncatedFrame {
++                offset: start_byte,
++                declared: byte_len,
++                available: frame.len().saturating_sub(start_byte),
++            })?;
++            bytes.copy_from_slice(source);
++        } else {
++            for (index, output) in bytes.iter_mut().enumerate() {
++                let source_index = start_byte + index;
++                let high = frame.get(source_index).copied().unwrap_or(0);
++                let low = frame.get(source_index + 1).copied().unwrap_or(0);
++                *output = (high << bit_offset) | (low >> (8 - bit_offset));
++            }
++        }
++        let trailing = declared % 8;
++        if trailing != 0 {
++            bytes[byte_len - 1] &= 0xff << (8 - trailing);
+         }
+     }
+     Ok(Some(AuxiliaryData {
+@@ -2720,6 +2730,34 @@ pub fn extract_joc_access_unit(
+     extract_joc_access_unit_for_profile(stream, frames, unit, JocValidationProfile::EtsiStrict)
+ }
+ 
++fn frame_skip_field_fast(frame: &[u8]) -> Result<bool, Eac3Error> {
++    let header = parse_syncframe_header(frame)?;
++    if header.frame_size > frame.len() {
++        return Err(Eac3Error::TruncatedFrame {
++            offset: 0,
++            declared: header.frame_size,
++            available: frame.len(),
++        });
++    }
++    if header.stream_type == StreamType::LegacyIndependent {
++        validate_ac3_crc(frame)?;
++        return Ok(false);
++    }
++    let mut bits = BitReader::new(&frame[..header.frame_size]);
++    let (_bsi, num_blocks_code) = parse_bsi_reader(&mut bits)?;
++    if num_blocks_code == 3 {
++        let _ = bits.read_bit()?;
++        let _ = bits.read_bit()?;
++    }
++    let _ = read_u8(&mut bits, 2)?;
++    let _ = bits.read_bit()?;
++    let mut syntax = 0_u8;
++    for index in 0..7 {
++        syntax |= u8::from(bits.read_bit()?) << index;
++    }
++    Ok(syntax & (1 << 5) != 0)
++}
++
+ fn parse_joc_access_unit_impl(
+     stream: &[u8],
+     frames: &[SyncframeIndexEntry],
+@@ -2765,7 +2803,22 @@ fn parse_joc_access_unit_impl(
              }
          }
          if include_skip_fields {
 -            inspect_skip_joc_carriers(frame, frame_index, &mut found)?;
-+            let parsed_frame = parse_audio_frame(frame)?;
-+            if parsed_frame.bsi.header.stream_type == StreamType::LegacyIndependent {
-+                validate_ac3_crc(frame)?;
-+            } else if parsed_frame.syntax.skip_field() {
++            let has_skip_field = if fast_dsp_enabled() {
++                frame_skip_field_fast(frame)?
++            } else {
++                let parsed_frame = parse_audio_frame(frame)?;
++                if parsed_frame.bsi.header.stream_type == StreamType::LegacyIndependent {
++                    validate_ac3_crc(frame)?;
++                }
++                parsed_frame.syntax.skip_field()
++            };
++            if has_skip_field {
 +                if let Some(parsed) = scan_skip_joc_carrier(frame)? {
 +                    register_joc_carrier(&mut found, frame_index, parsed)?;
 +                } else {
@@ -736,7 +2275,7 @@ index 4957bfb..9693516 100644
          }
      }
      let Some((carrier_frame, parsed)) = found else {
-@@ -2822,6 +2817,112 @@ fn register_joc_carrier(
+@@ -2822,6 +2875,112 @@ fn register_joc_carrier(
      Ok(())
  }
  
@@ -849,6 +2388,309 @@ index 4957bfb..9693516 100644
  fn inspect_skip_joc_carriers(
      frame: &[u8],
      frame_index: usize,
+diff --git a/crates/openjoc-eac3/src/mantissa.rs b/crates/openjoc-eac3/src/mantissa.rs
+index 991062e..1069c19 100644
+--- a/crates/openjoc-eac3/src/mantissa.rs
++++ b/crates/openjoc-eac3/src/mantissa.rs
+@@ -24,6 +24,73 @@ pub struct MantissaQuantizer {
+     pub symmetric: bool,
+ }
+ 
++const QUANTIZERS: [MantissaQuantizer; 16] = [
++    MantissaQuantizer { levels: 0, group_bits: 0, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 3, group_bits: 5, group_size: 3, symmetric: true },
++    MantissaQuantizer { levels: 5, group_bits: 7, group_size: 3, symmetric: true },
++    MantissaQuantizer { levels: 7, group_bits: 3, group_size: 1, symmetric: true },
++    MantissaQuantizer { levels: 11, group_bits: 7, group_size: 2, symmetric: true },
++    MantissaQuantizer { levels: 15, group_bits: 4, group_size: 1, symmetric: true },
++    MantissaQuantizer { levels: 32, group_bits: 5, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 64, group_bits: 6, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 128, group_bits: 7, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 256, group_bits: 8, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 512, group_bits: 9, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 1_024, group_bits: 10, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 2_048, group_bits: 11, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 4_096, group_bits: 12, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 16_384, group_bits: 14, group_size: 1, symmetric: false },
++    MantissaQuantizer { levels: 65_536, group_bits: 16, group_size: 1, symmetric: false },
++];
++
++const fn build_pow2_neg() -> [f64; 25] {
++    let mut table = [0.0_f64; 25];
++    let mut exponent = 0_usize;
++    while exponent < table.len() {
++        table[exponent] = f64::from_bits(((1023 - exponent) as u64) << 52);
++        exponent += 1;
++    }
++    table
++}
++
++const POW2_NEG: [f64; 25] = build_pow2_neg();
++
++const fn build_symmetric_values() -> [[f64; 15]; 6] {
++    let levels = [0_i32, 3, 5, 7, 11, 15];
++    let mut table = [[0.0_f64; 15]; 6];
++    let mut bap = 1_usize;
++    while bap < 6 {
++        let count = levels[bap] as usize;
++        let midpoint = (levels[bap] - 1) / 2;
++        let mut code = 0_i32;
++        while code < levels[bap] {
++            table[bap][code as usize] = (2 * (code - midpoint)) as f64 / levels[bap] as f64;
++            code += 1;
++        }
++        bap += 1;
++    }
++    table
++}
++
++const SYMMETRIC_VALUES: [[f64; 15]; 6] = build_symmetric_values();
++
++const GROUP_MAX_CODE: [u32; 16] = [
++    1, 27, 125, 7, 121, 15, 32, 64, 128, 256, 512, 1024, 2048, 4096, 16384, 65536,
++];
++
++#[inline]
++fn asymmetric_scale(bap: u8, code: u16) -> f64 {
++    let bits = u32::from(QUANTIZERS[bap as usize].group_bits);
++    let sign_bit = 1_i32 << (bits - 1);
++    let raw = i32::from(code);
++    let signed = if raw & sign_bit != 0 {
++        raw - (1_i32 << bits)
++    } else {
++        raw
++    };
++    f64::from(signed) * POW2_NEG[(bits - 1) as usize]
++}
++
+ /// Opt-in trace for one conventional mantissa element.
+ ///
+ /// The production decoder does not allocate this representation. It is used
+@@ -44,106 +111,10 @@ pub struct MantissaDecodeTrace {
+ ///
+ /// Returns [`Eac3Error::InvalidMantissaBap`] for values outside 0 through 15.
+ pub fn mantissa_quantizer(bap: u8) -> Result<MantissaQuantizer, Eac3Error> {
+-    let quantizer = match bap {
+-        0 => MantissaQuantizer {
+-            levels: 0,
+-            group_bits: 0,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        1 => MantissaQuantizer {
+-            levels: 3,
+-            group_bits: 5,
+-            group_size: 3,
+-            symmetric: true,
+-        },
+-        2 => MantissaQuantizer {
+-            levels: 5,
+-            group_bits: 7,
+-            group_size: 3,
+-            symmetric: true,
+-        },
+-        3 => MantissaQuantizer {
+-            levels: 7,
+-            group_bits: 3,
+-            group_size: 1,
+-            symmetric: true,
+-        },
+-        4 => MantissaQuantizer {
+-            levels: 11,
+-            group_bits: 7,
+-            group_size: 2,
+-            symmetric: true,
+-        },
+-        5 => MantissaQuantizer {
+-            levels: 15,
+-            group_bits: 4,
+-            group_size: 1,
+-            symmetric: true,
+-        },
+-        6 => MantissaQuantizer {
+-            levels: 32,
+-            group_bits: 5,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        7 => MantissaQuantizer {
+-            levels: 64,
+-            group_bits: 6,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        8 => MantissaQuantizer {
+-            levels: 128,
+-            group_bits: 7,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        9 => MantissaQuantizer {
+-            levels: 256,
+-            group_bits: 8,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        10 => MantissaQuantizer {
+-            levels: 512,
+-            group_bits: 9,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        11 => MantissaQuantizer {
+-            levels: 1_024,
+-            group_bits: 10,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        12 => MantissaQuantizer {
+-            levels: 2_048,
+-            group_bits: 11,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        13 => MantissaQuantizer {
+-            levels: 4_096,
+-            group_bits: 12,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        14 => MantissaQuantizer {
+-            levels: 16_384,
+-            group_bits: 14,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        15 => MantissaQuantizer {
+-            levels: 65_536,
+-            group_bits: 16,
+-            group_size: 1,
+-            symmetric: false,
+-        },
+-        actual => return Err(Eac3Error::InvalidMantissaBap { actual }),
+-    };
+-    Ok(quantizer)
++    QUANTIZERS
++        .get(usize::from(bap))
++        .copied()
++        .ok_or(Eac3Error::InvalidMantissaBap { actual: bap })
+ }
+ 
+ /// Decodes one Table 6.19–6.23 code or one asymmetric two's-complement word.
+@@ -341,6 +312,62 @@ impl MantissaGroupingState {
+         })
+     }
+ 
++    #[inline]
++    pub(crate) fn next_code_fast<R: BitRead>(
++        &mut self,
++        bits: &mut R,
++        bap: u8,
++    ) -> Result<MantissaCode, Eac3Error> {
++        let quantizer = QUANTIZERS[bap as usize];
++        if bap == 0 {
++            return Ok(MantissaCode { value: 0, raw_code: 0, grouped: false, group_position: 0 });
++        }
++        let width = quantizer.group_bits;
++        if quantizer.group_size == 1 {
++            let raw_code = bits.read_bits(width)? as u16;
++            if u32::from(raw_code) >= quantizer.levels {
++                return Err(Eac3Error::InvalidMantissaCode { bap, actual: raw_code });
++            }
++            return Ok(MantissaCode { value: raw_code, raw_code, grouped: false, group_position: 0 });
++        }
++        let index = usize::from(bap);
++        let group_position = self.positions[index];
++        let raw_code = if group_position == 0 {
++            let raw_code = bits.read_bits(width)? as u16;
++            if u32::from(raw_code) >= GROUP_MAX_CODE[index] {
++                return Err(Eac3Error::InvalidMantissaGroupCode { bap, actual: raw_code });
++            }
++            let (v0, v1, v2) = match bap {
++                1 => (
++                    raw_code / 9,
++                    (raw_code % 9) / 3,
++                    raw_code % 3,
++                ),
++                2 => (
++                    raw_code / 25,
++                    (raw_code % 25) / 5,
++                    raw_code % 5,
++                ),
++                _ => (
++                    raw_code / 11,
++                    raw_code % 11,
++                    0,
++                ),
++            };
++            self.values[index][0] = v0;
++            self.values[index][1] = v1;
++            self.values[index][2] = v2;
++            self.raw_codes[index] = raw_code;
++            raw_code
++        } else {
++            self.raw_codes[index]
++        };
++        let value = self.values[index][usize::from(group_position)];
++        let next_position = group_position + 1;
++        self.positions[index] = if next_position == quantizer.group_size { 0 } else { next_position };
++        Ok(MantissaCode { value, raw_code, grouped: true, group_position })
++    }
++
+     /// Advances a copy of this state without reading bits, returning the bit
+     /// width and group position for one frequency-ordered mantissa.
+     pub(crate) fn next_width(&mut self, bap: u8) -> Result<(u8, u8), Eac3Error> {
+@@ -420,6 +447,50 @@ pub(crate) fn decode_mantissas_with_state<R: BitRead>(
+     )
+ }
+ 
++/// Fast dequantization path for trusted internal E-AC-3 bit allocation and
++/// exponent arrays. It preserves the reference arithmetic while avoiding
++/// per-sample quantizer dispatch, grouping Vec allocation, and f64 powi/div.
++#[inline]
++pub(crate) fn decode_mantissas_valid<R: BitRead>(
++    bits: &mut R,
++    baps: &[u8],
++    exponents: &[u8],
++    dither: bool,
++    dither_values: &[f64],
++    dither_index: &mut usize,
++    grouping: &mut MantissaGroupingState,
++) -> Result<Vec<f64>, Eac3Error> {
++    let mut values = Vec::with_capacity(baps.len());
++    let mut index = 0_usize;
++    while index < baps.len() {
++        let bap = baps[index];
++        let exponent = exponents[index];
++        if bap == 0 {
++            let dither_value = if dither {
++                let value = *dither_values
++                    .get(*dither_index)
++                    .ok_or(Eac3Error::MissingDitherValue { index: *dither_index })?;
++                *dither_index += 1;
++                value
++            } else {
++                0.0
++            };
++            values.push(dither_value * POW2_NEG[usize::from(exponent)]);
++            index += 1;
++            continue;
++        }
++        let code = grouping.next_code_fast(bits, bap)?;
++        let base = if bap <= 5 {
++            SYMMETRIC_VALUES[usize::from(bap)][usize::from(code.value)]
++        } else {
++            asymmetric_scale(bap, code.value)
++        };
++        values.push(base * POW2_NEG[usize::from(exponent)]);
++        index += 1;
++    }
++    Ok(values)
++}
++
+ pub(crate) fn decode_mantissas_with_state_and_trace<R: BitRead>(
+     bits: &mut R,
+     baps: &[u8],
 diff --git a/crates/openjoc-eac3/src/single_precision_transform.rs b/crates/openjoc-eac3/src/single_precision_transform.rs
 index bc31b99..7c10cac 100644
 --- a/crates/openjoc-eac3/src/single_precision_transform.rs
@@ -1158,7 +3000,7 @@ index 93848b1..be22d76 100644
              let labels = layout.channel_labels();
              let mut channels = Vec::with_capacity(labels.len());
 diff --git a/crates/openjoc-joc/src/decoder.rs b/crates/openjoc-joc/src/decoder.rs
-index b59a8c7..99c209b 100644
+index b59a8c7..49dad7b 100644
 --- a/crates/openjoc-joc/src/decoder.rs
 +++ b/crates/openjoc-joc/src/decoder.rs
 @@ -2,13 +2,13 @@
@@ -1180,7 +3022,7 @@ index b59a8c7..99c209b 100644
  use serde::{Deserialize, Serialize};
  use std::{
      fmt,
-@@ -17,6 +17,94 @@ use std::{
+@@ -17,6 +17,114 @@ use std::{
  
  const QMF_SUBBANDS: usize = 64;
  
@@ -1246,6 +3088,26 @@ index b59a8c7..99c209b 100644
 +        }
 +    }
 +
++    fn analyze_f32_into(
++        &mut self,
++        pcm: &[f32],
++        out: &mut [Complex32; QMF_SUBBANDS],
++    ) {
++        match self {
++            Self::Reference(qmf) => {
++                let mut input = [0.0_f64; QMF_SUBBANDS];
++                for (dst, &src) in input.iter_mut().zip(pcm) {
++                    *dst = f64::from(src);
++                }
++                let values = qmf.analyze(&input);
++                for (dst, value) in out.iter_mut().zip(values) {
++                    *dst = Complex32::new(value.re as f32, value.im as f32);
++                }
++            }
++            Self::Single(qmf) => qmf.analyze_slot_f32_into(pcm, out),
++        }
++    }
++
 +    fn synthesize(&mut self, subbands: &[Complex64; QMF_SUBBANDS]) -> [f64; QMF_SUBBANDS] {
 +        match self {
 +            Self::Reference(qmf) => qmf.synthesize(subbands),
@@ -1275,7 +3137,7 @@ index b59a8c7..99c209b 100644
  /// Opt-in timing for the reconstruction stages that make up one JOC decode.
  ///
  /// This is diagnostic state only. It is disabled on the normal render path and
-@@ -64,6 +152,8 @@ pub struct ReconstructionRowStages {
+@@ -64,6 +172,8 @@ pub struct ReconstructionRowStages {
  pub struct DecodedJocFrame {
      /// QMF output indexed by reconstruction row, not authored object.
      pub reconstruction_qmf: Vec<Vec<[Complex64; QMF_SUBBANDS]>>,
@@ -1284,7 +3146,7 @@ index b59a8c7..99c209b 100644
      /// PCM rows emitted by the JOC reconstruction basis.
      pub reconstruction_basis: ReconstructionBasis,
      /// Alternative PCM rows for the experimental phase-matrix presentation.
-@@ -187,9 +277,9 @@ pub struct JocDecoderState {
+@@ -187,9 +297,9 @@ pub struct JocDecoderState {
      previous_matrices: Vec<Vec<[f64; QMF_SUBBANDS]>>,
      previous_matrix_available: Vec<bool>,
      single_precision_matrix_timing: bool,
@@ -1297,7 +3159,77 @@ index b59a8c7..99c209b 100644
      flat7_reconstruction: Option<Flat7Reconstruction>,
      reconstruction_tail_flushed: bool,
      reconstruction_timing_enabled: bool,
-@@ -400,11 +490,51 @@ impl JocDecoderState {
+@@ -346,6 +456,69 @@ impl JocDecoderState {
+         self.decode_pcm_frame_inner(frame, downmix_pcm, false)
+     }
+ 
++    /// Decodes a 24-slot JOC frame from already-normalized f32 base planes.
++    /// This is the external fixed-point/base-decoded PCM path used by the
++    /// native player: QMF analysis reads f32 directly without f64 conversion.
++    pub fn decode_pcm_frame_f32(
++        &mut self,
++        frame: &JocFrame,
++        downmix_pcm: &[&[f32]],
++    ) -> Result<DecodedJocFrame, JocDecodeError> {
++        self.begin_reconstruction_timing();
++        let expected_channels = usize::from(frame.header.channel_count);
++        if downmix_pcm.len() != expected_channels {
++            return Err(JocDecodeError::InputChannelCount {
++                expected: expected_channels,
++                actual: downmix_pcm.len(),
++            });
++        }
++        let samples = downmix_pcm.first().map_or(0, |p| p.len());
++        if downmix_pcm.iter().any(|channel| channel.len() != samples) {
++            return Err(JocDecodeError::InputTimeslotMismatch);
++        }
++        if samples != MATRIX_TIMESLOTS * QMF_SUBBANDS {
++            return Err(JocDecodeError::InputSampleCountNotQmfAligned { samples });
++        }
++        if !crate::fast_dsp_enabled() || crate::phase_panning_requested() {
++            return Err(JocDecodeError::InputSampleCountNotQmfAligned { samples });
++        }
++        let reset = self.requires_state_reset(frame)
++            || self.analysis_states.len() != expected_channels;
++        let buffer_start = self.timing_start();
++        let mut analysis_states = if reset {
++            vec![QmfState::new(true); expected_channels]
++        } else {
++            std::mem::take(&mut self.analysis_states)
++        };
++        self.record_timing(|timing| &mut timing.buffer_initialization, buffer_start);
++        let analysis_start = self.timing_start();
++        let mut inputs32: Vec<Vec<[Complex32; QMF_SUBBANDS]>> =
++            Vec::with_capacity(expected_channels);
++        for (channel, analysis) in downmix_pcm.iter().zip(&mut analysis_states) {
++            let mut rows: Vec<[Complex32; QMF_SUBBANDS]> =
++                Vec::with_capacity(MATRIX_TIMESLOTS);
++            for chunk in channel.chunks_exact(QMF_SUBBANDS) {
++                let mut row = [Complex32::ZERO; QMF_SUBBANDS];
++                analysis.analyze_f32_into(chunk, &mut row);
++                rows.push(row);
++            }
++            inputs32.push(rows);
++        }
++        self.record_timing(|timing| &mut timing.qmf_analysis, analysis_start);
++        let decoded =
++            self.decode_frame_inner_fast32(frame, &inputs32, expected_channels, MATRIX_TIMESLOTS);
++        match decoded {
++            Ok(decoded) => {
++                self.analysis_states = analysis_states;
++                Ok(decoded)
++            }
++            Err(error) => {
++                self.analysis_states = analysis_states;
++                Err(error)
++            }
++        }
++    }
++
+     /// Uses the single-precision causal Flat7 reconstruction for a 24-slot
+     /// seven-carrier PCM frame. Other reconstruction shapes retain the
+     /// conformance filterbank.
+@@ -400,11 +573,51 @@ impl JocDecoderState {
              return Ok(decoded);
          }
  
@@ -1350,7 +3282,7 @@ index b59a8c7..99c209b 100644
          } else {
              self.analysis_states.clone()
          };
-@@ -428,6 +558,7 @@ impl JocDecoderState {
+@@ -428,6 +641,7 @@ impl JocDecoderState {
          let decoded = self.decode_frame_inner(frame, &inputs, None)?;
          self.analysis_states = analysis_states;
          Ok(decoded)
@@ -1358,7 +3290,7 @@ index b59a8c7..99c209b 100644
      }
  
      /// Decodes a retained JOC frame and commits state only after full success.
-@@ -469,6 +600,14 @@ impl JocDecoderState {
+@@ -469,6 +683,14 @@ impl JocDecoderState {
              return Err(JocDecodeError::InputTimeslotMismatch);
          }
  
@@ -1373,7 +3305,7 @@ index b59a8c7..99c209b 100644
          let state_reset = self.requires_state_reset(frame)
              || (self.previous_sequence.is_some()
                  && self.flat7_reconstruction.is_some() != flat7.is_some());
-@@ -622,7 +761,7 @@ impl JocDecoderState {
+@@ -622,7 +844,7 @@ impl JocDecoderState {
                  let buffer_start = self.timing_start();
                  let mut synthesis_states =
                      if state_reset || self.synthesis_states.len() != frame.objects.len() {
@@ -1382,7 +3314,7 @@ index b59a8c7..99c209b 100644
                      } else {
                          self.synthesis_states.clone()
                      };
-@@ -646,7 +785,7 @@ impl JocDecoderState {
+@@ -646,7 +868,7 @@ impl JocDecoderState {
                      quadrature_states = if state_reset
                          || self.quadrature_synthesis_states.len() != frame.objects.len()
                      {
@@ -1391,7 +3323,7 @@ index b59a8c7..99c209b 100644
                      } else {
                          std::mem::take(&mut self.quadrature_synthesis_states)
                      };
-@@ -687,6 +826,7 @@ impl JocDecoderState {
+@@ -687,6 +909,7 @@ impl JocDecoderState {
          self.reconstruction_tail_flushed = false;
          Ok(DecodedJocFrame {
              reconstruction_qmf,
@@ -1399,7 +3331,7 @@ index b59a8c7..99c209b 100644
              reconstruction_basis,
              quadrature_basis,
              stages,
-@@ -694,6 +834,318 @@ impl JocDecoderState {
+@@ -694,6 +917,318 @@ impl JocDecoderState {
          })
      }
  
@@ -1718,7 +3650,7 @@ index b59a8c7..99c209b 100644
      fn requires_state_reset(&self, frame: &JocFrame) -> bool {
          let sequence_reset = self.previous_sequence.is_some_and(|previous| {
              let expected = if previous == 1023 { 1 } else { previous + 1 };
-@@ -706,6 +1158,207 @@ impl JocDecoderState {
+@@ -706,6 +1241,207 @@ impl JocDecoderState {
      }
  }
  
@@ -1927,7 +3859,7 @@ index b59a8c7..99c209b 100644
      if gain == 1.0 {
          return;
 diff --git a/crates/openjoc-joc/src/lib.rs b/crates/openjoc-joc/src/lib.rs
-index c784840..f14f2f8 100644
+index c784840..1c47ee9 100644
 --- a/crates/openjoc-joc/src/lib.rs
 +++ b/crates/openjoc-joc/src/lib.rs
 @@ -10,8 +10,37 @@ mod decoder;
@@ -1968,6 +3900,144 @@ index c784840..f14f2f8 100644
  mod timeline;
  pub use clip_gain::joc_clip_gain;
  pub use parser::{
+@@ -128,7 +157,58 @@ pub fn decode_huffman(
+     nodes: &[[i16; 2]],
+     codeword_bits: Option<usize>,
+ ) -> Result<u16, HuffmanError> {
+-    Ok(decode_huffman_codeword(reader, nodes, codeword_bits)?.symbol)
++    decode_huffman_symbol(reader, nodes, codeword_bits)
++}
++
++#[inline]
++pub(crate) fn decode_huffman_symbol(
++    reader: &mut impl BitRead,
++    nodes: &[[i16; 2]],
++    codeword_bits: Option<usize>,
++) -> Result<u16, HuffmanError> {
++    if nodes.is_empty() {
++        return Err(HuffmanError::InvalidNode {
++            node: 0,
++            node_count: 0,
++        });
++    }
++    let mut node = 0_usize;
++    let mut consumed = 0_usize;
++    loop {
++        if consumed >= codeword_bits.unwrap_or(usize::MAX) {
++            return Err(HuffmanError::TruncatedCodeword);
++        }
++        if consumed > nodes.len() {
++            return Err(HuffmanError::CyclicTree);
++        }
++        let branches = nodes.get(node).ok_or(HuffmanError::InvalidNode {
++            node,
++            node_count: nodes.len(),
++        })?;
++        let bit = match reader.read_bit() {
++            Ok(bit) => bit,
++            Err(BitError::EndOfInput { .. }) => return Err(HuffmanError::TruncatedCodeword),
++            Err(error) => return Err(HuffmanError::BitReader(error)),
++        };
++        consumed += 1;
++        let next = branches[usize::from(bit)];
++        if next <= 0 {
++            return u16::try_from(-i32::from(next) - 1).map_err(|_| HuffmanError::InvalidNode {
++                node,
++                node_count: nodes.len(),
++            });
++        }
++        node = usize::try_from(next).map_err(|_| HuffmanError::InvalidNode {
++            node,
++            node_count: nodes.len(),
++        })?;
++        if node >= nodes.len() {
++            return Err(HuffmanError::InvalidNode {
++                node,
++                node_count: nodes.len(),
++            });
++        }
++    }
+ }
+ 
+ /// Decodes and retains one MSB-first codeword for diagnostics and raw syntax dumps.
+diff --git a/crates/openjoc-joc/src/parser.rs b/crates/openjoc-joc/src/parser.rs
+index 6686657..a01aaf8 100644
+--- a/crates/openjoc-joc/src/parser.rs
++++ b/crates/openjoc-joc/src/parser.rs
+@@ -1,6 +1,7 @@
+ // pattern: Functional Core
+ 
+ use crate::{HuffmanCodeword, HuffmanError, all_huffman_tables, decode_huffman_codeword};
++use crate::decode_huffman_symbol;
+ use openjoc_bitio::{BitError, BitRead, BitReader};
+ use std::fmt;
+ 
+@@ -162,6 +163,29 @@ struct ObjectInfo {
+ /// syntax, invalid sparse channels, trailing fields, or nonzero padding.
+ #[allow(clippy::similar_names, clippy::too_many_lines)]
+ pub fn parse_joc_payload(payload: &[u8]) -> Result<JocFrame, JocParseError> {
++    if crate::fast_dsp_enabled() {
++        parse_joc_payload_impl::<true>(payload)
++    } else {
++        parse_joc_payload_impl::<false>(payload)
++    }
++}
++
++#[inline]
++fn read_huffman_codeword<const COMPACT: bool>(
++    reader: &mut impl BitRead,
++    nodes: &[[i16; 2]],
++) -> Result<HuffmanCodeword, HuffmanError> {
++    if COMPACT {
++        Ok(HuffmanCodeword {
++            bits: Vec::new(),
++            symbol: decode_huffman_symbol(reader, nodes, None)?,
++        })
++    } else {
++        decode_huffman_codeword(reader, nodes, None)
++    }
++}
++
++fn parse_joc_payload_impl<const COMPACT: bool>(payload: &[u8]) -> Result<JocFrame, JocParseError> {
+     let mut reader = BitReader::new(payload);
+     let downmix_index = read_u8(&mut reader, 3)?;
+     let channel_count = match downmix_index {
+@@ -263,10 +287,9 @@ pub fn parse_joc_payload(payload: &[u8]) -> Result<JocFrame, JocParseError> {
+                 };
+                 let mut channel_deltas = Vec::with_capacity(usize::from(info.band_count - 1));
+                 for _ in 1..info.band_count {
+-                    channel_deltas.push(decode_huffman_codeword(
++                    channel_deltas.push(read_huffman_codeword::<COMPACT>(
+                         &mut reader,
+                         index_table.nodes,
+-                        None,
+                     )?);
+                 }
+                 let vector_table = match info.quant_mode {
+@@ -275,10 +298,9 @@ pub fn parse_joc_payload(payload: &[u8]) -> Result<JocFrame, JocParseError> {
+                 };
+                 let mut vector_symbols = Vec::with_capacity(usize::from(info.band_count));
+                 for _ in 0..info.band_count {
+-                    vector_symbols.push(decode_huffman_codeword(
++                    vector_symbols.push(read_huffman_codeword::<COMPACT>(
+                         &mut reader,
+                         vector_table.nodes,
+-                        None,
+                     )?);
+                 }
+                 JocPayloadData::Sparse {
+@@ -295,10 +317,9 @@ pub fn parse_joc_payload(payload: &[u8]) -> Result<JocFrame, JocParseError> {
+                 for _ in 0..channel_count {
+                     let mut channel = Vec::with_capacity(usize::from(info.band_count));
+                     for _ in 0..info.band_count {
+-                        channel.push(decode_huffman_codeword(
++                        channel.push(read_huffman_codeword::<COMPACT>(
+                             &mut reader,
+                             matrix_table.nodes,
+-                            None,
+                         )?);
+                     }
+                     matrix_symbols.push(channel);
 diff --git a/crates/openjoc-joc/src/stereo_qmf.rs b/crates/openjoc-joc/src/stereo_qmf.rs
 new file mode 100644
 index 0000000..53ddfb7
@@ -2088,7 +4158,7 @@ index 0000000..53ddfb7
 +    }
 +}
 diff --git a/crates/openjoc-qmf/src/radix_four.rs b/crates/openjoc-qmf/src/radix_four.rs
-index 9c81ced..e98352a 100644
+index 9c81ced..5963616 100644
 --- a/crates/openjoc-qmf/src/radix_four.rs
 +++ b/crates/openjoc-qmf/src/radix_four.rs
 @@ -1,5 +1,4 @@
@@ -2189,7 +4259,7 @@ index 9c81ced..e98352a 100644
              synthesis_history: [[0.0; WINDOW_SLOTS - 1]; QMF_BANDS],
          }
      }
-@@ -35,101 +105,316 @@ impl SinglePrecisionQmf64 {
+@@ -35,101 +105,325 @@ impl SinglePrecisionQmf64 {
      /// Analyzes one slot of PCM whose samples have already been divided by 16.
      #[must_use]
      pub fn analyze_slot(&mut self, pcm: &[f32; QMF_BANDS]) -> [Complex32; QMF_BANDS] {
@@ -2211,6 +4281,15 @@ index 9c81ced..e98352a 100644
 +        let head = (self.analysis_head + 1) & 15;
 +        self.analysis_head = head;
 +        self.analysis_history[head] = *pcm;
++        self.analyze_active_into(out);
++    }
++
++    /// Analyzes one slot of f32 PCM, copying it into the history row.
++    pub fn analyze_slot_f32_into(&mut self, pcm: &[f32], out: &mut [Complex32; QMF_BANDS]) {
++        debug_assert_eq!(pcm.len(), QMF_BANDS);
++        let head = (self.analysis_head + 1) & 15;
++        self.analysis_head = head;
++        self.analysis_history[head].copy_from_slice(pcm);
 +        self.analyze_active_into(out);
 +    }
 +
@@ -2572,7 +4651,7 @@ index 9c81ced..e98352a 100644
  fn rotate(value: Complex32, phase: Complex32) -> Complex32 {
      Complex32::new(
          phase.re * value.re - phase.im * value.im,
-@@ -137,62 +422,85 @@ fn rotate(value: Complex32, phase: Complex32) -> Complex32 {
+@@ -137,62 +431,85 @@ fn rotate(value: Complex32, phase: Complex32) -> Complex32 {
      )
  }
  
@@ -2950,14 +5029,98 @@ index 87e0abf..db567ba 100644
                      rows: vec![vec![0.0; 64]],
                  },
 diff --git a/crates/openjoc-scene/src/payload_decoder.rs b/crates/openjoc-scene/src/payload_decoder.rs
-index 9fdf7da..4f2a4ec 100644
+index 9fdf7da..4f97bba 100644
 --- a/crates/openjoc-scene/src/payload_decoder.rs
 +++ b/crates/openjoc-scene/src/payload_decoder.rs
-@@ -322,6 +322,7 @@ impl PayloadDecoder {
-         );
+@@ -251,7 +251,7 @@ impl PayloadDecoder {
+         &mut self,
+         input: JocFrameInput<'_>,
+     ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
+-        self.decode_frame_inner(input, binding_codec_profile(self.oamd_profile), None, None)
++        self.decode_frame_inner(input, binding_codec_profile(self.oamd_profile), None, None, None)
+     }
+ 
+     fn decode_frame_inner(
+@@ -260,6 +260,7 @@ impl PayloadDecoder {
+         binding_profile: BindingCodecProfile,
+         joc_proof: Option<ParsedJocProof>,
+         oamd_proof: Option<ParsedOamdProof>,
++        downmix_pcm_f32: Option<&[&[f32]]>,
+     ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
+         if input.frame_index != self.next_frame_index {
+             return Err(PayloadDecodeError::UnexpectedFrameIndex {
+@@ -315,17 +316,18 @@ impl PayloadDecoder {
+         layout.validate_reconstruction_basis(usize::from(joc.header.object_count))?;
+ 
+         let mut next_joc = self.joc.clone();
+-        let flat7 = flat7_qmf_frame(
+-            &joc,
+-            input.sample_rate,
+-            input.downmix_pcm.first().map_or(0, Vec::len) as u64,
+-        );
++        let frame_samples = downmix_pcm_f32
++            .map_or_else(|| input.downmix_pcm.first().map_or(0, Vec::len), |planes| planes.first().map_or(0, |p| p.len()));
++        let flat7 = flat7_qmf_frame(&joc, input.sample_rate, frame_samples as u64);
          next_joc.set_single_precision_matrix_timing(
              flat7
 +                || std::env::var_os("OPENJOC_FAST_DSP").is_some()
                  || (self.oamd_profile == OamdParseProfile::ObservedVendorCompat
                      && matches!(joc.header.downmix_index, 1 | 3)),
          );
+-        let decoded = if flat7 {
++        let decoded = if let Some(planes) = downmix_pcm_f32 {
++            next_joc.decode_pcm_frame_f32(&joc, planes)?
++        } else if flat7 {
+             next_joc.decode_flat7_pcm_frame(&joc, input.downmix_pcm)?
+         } else {
+             next_joc.decode_pcm_frame(&joc, input.downmix_pcm)?
+@@ -351,7 +353,6 @@ impl PayloadDecoder {
+         let mut reconstruction_timing = next_joc.take_reconstruction_timing();
+         reconstruction_timing.payload_parsing += payload_parsing;
+         self.last_reconstruction_timing = reconstruction_timing;
+-        let frame_samples = input.downmix_pcm.first().map_or(0, Vec::len);
+         let sample_range_end = self
+             .next_sample
+             .checked_add(
+@@ -526,6 +527,32 @@ impl PayloadDecoder {
+         result
+     }
+ 
++    /// Same as [`Self::decode_frame_with_parsed_payloads_to_frame`], using f32
++    /// base planes supplied by an external fixed-point E-AC-3 decoder.
++    pub fn decode_frame_with_parsed_payloads_to_frame_f32(
++        &mut self,
++        mut input: JocFrameInput<'_>,
++        profile: OamdParseProfile,
++        binding_profile: BindingCodecProfile,
++        joc_proof: Option<ParsedJocProof>,
++        oamd_proof: Option<ParsedOamdProof>,
++        downmix_pcm_f32: &[&[f32]],
++    ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
++        let previous = self.oamd_profile;
++        self.oamd_profile = profile;
++        // `downmix_pcm` is unused on this path but keeps the public input shape.
++        let _ = &input.downmix_pcm;
++        let result = self.decode_frame_inner(
++            input,
++            binding_profile,
++            joc_proof,
++            oamd_proof,
++            Some(downmix_pcm_f32),
++        );
++        self.oamd_profile = previous;
++        result
++    }
++
+     /// Decodes one frame under explicit syntax and independently admitted
+     /// binding profiles. Compatibility syntax never mints a binding profile
+     /// implicitly; production callers must supply the separately verified
+@@ -553,7 +580,7 @@ impl PayloadDecoder {
+         joc_proof: Option<ParsedJocProof>,
+         oamd_proof: Option<ParsedOamdProof>,
+     ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
+-        self.decode_frame_inner(input, binding_profile, joc_proof, oamd_proof)
++        self.decode_frame_inner(input, binding_profile, joc_proof, oamd_proof, None)
+     }
+ 
+     /// Takes the old reconstruction tail produced by the last successful

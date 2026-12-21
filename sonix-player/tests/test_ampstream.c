@@ -975,6 +975,26 @@ int main(void) {
 	ampstream_info_t jinfo;
 	ampstream_file_t *jf = NULL;
 	assert(ampstream_file_open(g_paths[0], &jinfo, &jf));
+	// Let the normal read-ahead window settle so the snapshot includes any
+	// segments fetched before the seek request (the baseline window is 15 s,
+	// about five of these three-second test segments).
+	int jbefore[JUMP_SEGS];
+	for (int quiet = 0, last_total = -1; quiet < 8;) {
+		usleep(10 * 1000);
+		int total = 0;
+		for (int i = 0; i < JUMP_SEGS; i++) {
+			total += g_jseg_hits[i];
+		}
+		if (total == last_total) {
+			quiet++;
+		} else {
+			last_total = total;
+			quiet = 0;
+		}
+	}
+	for (int i = 0; i < JUMP_SEGS; i++) {
+		jbefore[i] = g_jseg_hits[i];
+	}
 	uint64_t target = 9 * JUMP_SEG_FRAMES + 10 * 1024;
 	assert(ampstream_file_request_seek(jf, target));
 	for (int w = 0; w < 1000 && (ampstream_file_seek_pending(jf) ||
@@ -984,9 +1004,9 @@ int main(void) {
 	assert(!ampstream_file_seek_pending(jf));
 	assert(ampstream_file_produced_frames(jf) >= target);
 	for (int i = 3; i <= 8; i++) {
-		assert(g_jseg_hits[i] == 0);
+		assert(g_jseg_hits[i] == jbefore[i]);
 	}
-	assert(g_jseg_hits[9] > 0);
+	assert(g_jseg_hits[9] > jbefore[9]);
 	ampstream_seek_point_t jhint = {0, 0};
 	assert(ampstream_file_seek_hint(jf, target, &jhint));
 	assert(jhint.frame <= target && jhint.frame >= 9 * JUMP_SEG_FRAMES);
@@ -999,6 +1019,7 @@ int main(void) {
 	// Backward into the region the forward jump skipped must jump back and
 	// become readable again.
 	int hit4 = g_jseg_hits[4];
+	int hit3 = g_jseg_hits[3];
 	uint64_t back = 4 * JUMP_SEG_FRAMES + 5 * 1024;
 	assert(ampstream_file_request_seek(jf, back));
 	for (int w = 0; w < 1000 && (ampstream_file_seek_pending(jf) ||
@@ -1008,10 +1029,9 @@ int main(void) {
 	assert(!ampstream_file_seek_pending(jf));
 	assert(ampstream_file_produced_frames(jf) >= back);
 	assert(g_jseg_hits[4] > hit4);
-	// The normal pacing window may read on into segment 5/6 after the jump,
-	// but the far skipped segments (3 and 7..8) stay untouched.
-	assert(g_jseg_hits[3] == 0);
-	assert(g_jseg_hits[7] == 0 && g_jseg_hits[8] == 0);
+	// The normal 15 s pacing window may read ahead into later segments after
+	// landing on segment 4, but it must not walk backwards into segment 3.
+	assert(g_jseg_hits[3] == hit3);
 	assert(ampstream_file_seek_hint(jf, back, &jhint));
 	assert(jhint.frame <= back && jhint.frame >= 4 * JUMP_SEG_FRAMES);
 	assert(ampstream_file_seek_payload(jf, 0));

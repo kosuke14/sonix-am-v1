@@ -53,7 +53,7 @@ int ec3dec_probe(const uint8_t *data, int len, ec3_info_t *info)
 		   : -1;
 }
 
-ec3dec_t *ec3dec_open(int want_eac3)
+static ec3dec_t *ec3dec_open_mode(int want_eac3, int native_layout)
 {
 	ec3dec_t *d = calloc(1, sizeof(*d));
 	if (!d)
@@ -65,11 +65,18 @@ ec3dec_t *ec3dec_open(int want_eac3)
 		free(d);
 		return NULL;
 	}
-	/* The decoder may keep its input channels or downmix to stereo; a
-	 * native caller starts with the stereo default. */
-	av_channel_layout_from_mask(&d->avctx.ch_layout, 3);
+	/* The stereo default folds 5.1/7.1 material for ordinary playback. A JOC
+	 * base decoder keeps the full coded layout so its channels can feed the
+	 * object renderer. */
 	AC3DecodeContext *s = d->avctx.priv_data;
-	av_channel_layout_from_mask(&s->downmix_layout, 3);
+	if (!native_layout) {
+		av_channel_layout_from_mask(&d->avctx.ch_layout, 3);
+		av_channel_layout_from_mask(&s->downmix_layout, 3);
+	} else {
+		// Seed the fixed-point dither from each frame's bytes so a seek into
+		// the middle of a track reproduces the same PCM as continuous decode.
+		s->consistent_noise_generation = 1;
+	}
 	if (ec3_ac3_init(&d->avctx) < 0) {
 		free(d->avctx.priv_data);
 		free(d);
@@ -78,6 +85,16 @@ ec3dec_t *ec3dec_open(int want_eac3)
 	d->frame.extended_data = d->frame.data;
 	d->channels = d->avctx.ch_layout.nb_channels;
 	return d;
+}
+
+ec3dec_t *ec3dec_open(int want_eac3)
+{
+	return ec3dec_open_mode(want_eac3, 0);
+}
+
+ec3dec_t *ec3dec_open_native(int want_eac3)
+{
+	return ec3dec_open_mode(want_eac3, 1);
 }
 
 int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
@@ -125,6 +142,42 @@ int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
 	d->pcm_frames = n;
 	d->channels = ch;
 	*out = pcm;
+	*channels = ch;
+	*sample_rate = d->avctx.sample_rate;
+	*samples = n;
+	return used;
+}
+
+uint64_t ec3dec_layout_mask(const ec3dec_t *d)
+{
+	return d && d->avctx.ch_layout.order == AV_CHANNEL_ORDER_NATIVE
+			   ? d->avctx.ch_layout.u.mask
+			   : 0;
+}
+
+int ec3dec_decode_planes(ec3dec_t *d, const uint8_t *data, int len,
+			 const int16_t *planes[8], int *channels,
+			 int *sample_rate, int *samples)
+{
+	if (!d || !data || len <= 0 || !planes)
+		return 0;
+	drop_frame(d);
+	int got = 0;
+	int used = ec3_ac3_decode(&d->avctx, &d->frame, &got, data, len);
+	if (used < 0)
+		return -1;
+	if (!got)
+		return used > 0 ? used : 0;
+	int ch = d->avctx.ch_layout.nb_channels;
+	int n = d->frame.nb_samples;
+	if (ch <= 0 || ch > 8 || n <= 0 || !d->frame.data[0]) {
+		drop_frame(d);
+		return -1;
+	}
+	for (int c = 0; c < 8; c++)
+		planes[c] = c < ch ? (const int16_t *)d->frame.data[c] : NULL;
+	d->pcm_frames = n;
+	d->channels = ch;
 	*channels = ch;
 	*sample_rate = d->avctx.sample_rate;
 	*samples = n;

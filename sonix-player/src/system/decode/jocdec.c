@@ -6,6 +6,7 @@
 #ifdef SONIX_HAVE_OPENJOC
 
 #include "openjoc.h"
+#include "ec3/ec3dec.h"
 
 // The device has glibc 2.22; Rust's std asks for getrandom@GLIBC_2.25 on
 // Linux. Syscall 4353 is getrandom on MIPS o32 and has been there since
@@ -27,6 +28,9 @@ long getrandom(void *buf, size_t len, unsigned int flags) {
 
 struct jocdec {
 	openjoc_decoder *dec;
+	ec3dec_t *base_dec;
+	float *base_pcm;
+	size_t base_cap;
 	unsigned channels;
 	int rate;
 	unsigned l_idx[JOC_MAX_CHANNELS];
@@ -44,7 +48,10 @@ struct jocdec {
 	bool folded;
 };
 
-bool jocdec_available(void) { return true; }
+bool jocdec_available(void) {
+	jocdec_init();
+	return true;
+}
 
 void jocdec_init(void) {
 	// The X1600 is a single-core 1 GHz MIPS32r2. OpenJOC's f64 reference
@@ -60,9 +67,16 @@ void jocdec_init(void) {
 	if (!getenv("OPENJOC_STEREO_FOLD")) {
 		setenv("OPENJOC_STEREO_FOLD", "1", 1);
 	}
+	// The stereo fold renders the 15 JOC reconstruction rows and ignores the
+	// base LFE plane, so skip its inverse transform while keeping the bitstream
+	// cursor and output shape unchanged.
+	if (!getenv("OPENJOC_DROP_LFE")) {
+		setenv("OPENJOC_DROP_LFE", "1", 1);
+	}
 }
 
 bool joc_probe_au(const uint8_t *au, size_t len) {
+	jocdec_init();
 	if (!au || len == 0) {
 		return false;
 	}
@@ -207,6 +221,10 @@ jocdec_t *jocdec_open(void) {
 		return NULL;
 	}
 	d->dec = sd;
+	// The player format is E-AC-3 JOC; decode the base 5.1 bed with the fast
+	// fixed-point decoder and leave JOC/OAMD reconstruction to OpenJOC. Any
+	// other channel layout falls back to OpenJOC's internal decoder.
+	d->base_dec = ec3dec_open_native(1);
 	d->channels = info.channel_count;
 	d->rate = (int)info.sample_rate;
 	d->folded = info.channel_count == 2;
@@ -235,6 +253,10 @@ void jocdec_close(jocdec_t *d) {
 	if (!d) {
 		return;
 	}
+	if (d->base_dec) {
+		ec3dec_close(d->base_dec);
+	}
+	free(d->base_pcm);
 	if (d->dec) {
 		openjoc_decoder_destroy(d->dec);
 	}
@@ -314,9 +336,67 @@ static void jocdec_pump(jocdec_t *d) {
 	}
 }
 
+// Returns 1 when the external-base path handled the AU, 0 when the caller
+// should use OpenJOC's internal E-AC-3 decoder, -1 on a handled failure.
+static int jocdec_send_base(jocdec_t *d, const uint8_t *data, size_t len) {
+	if (!d->base_dec) {
+		return 0;
+	}
+	const int16_t *in[8];
+	int ch = 0, sr = 0, n = 0;
+	int used = ec3dec_decode_planes(d->base_dec, data, (int)len, in, &ch, &sr, &n);
+	if (used <= 0 || ch != 6 || sr != 48000 || n <= 0 || n > 8192) {
+		return 0;
+	}
+	// AV_CH_LAYOUT_5POINT1 (FL FR FC LFE SL SR) in native channel order.
+	if (ec3dec_layout_mask(d->base_dec) != 0x60fULL) {
+		return 0;
+	}
+	int plan[9];
+	ec3dec_plan(d->base_dec, plan);
+	int slot[5] = {plan[0], plan[1], plan[2], plan[6], plan[7]};
+	for (int c = 0; c < 5; c++) {
+		if (slot[c] < 0 || slot[c] >= ch || !in[slot[c]]) {
+			return 0;
+		}
+	}
+	size_t need = (size_t)5 * (size_t)n;
+	if (need > d->base_cap) {
+		float *grown = realloc(d->base_pcm, need * sizeof(float));
+		if (!grown) {
+			d->failed = true;
+			return -1;
+		}
+		d->base_pcm = grown;
+		d->base_cap = need;
+	}
+	const float *planes[5];
+	for (int c = 0; c < 5; c++) {
+		const int16_t *src = in[slot[c]];
+		float *dst = d->base_pcm + (size_t)c * (size_t)n;
+		for (int i = 0; i < n; i++) {
+			dst[i] = (float)src[i] * (1.0f / 32768.0f);
+		}
+		planes[c] = dst;
+	}
+	openjoc_status st = openjoc_decoder_send_packet_with_base_pcm(
+		d->dec, data, len, OPENJOC_NO_PTS, 0, planes, 5, (size_t)n);
+	if (st != OPENJOC_STATUS_OK && st != OPENJOC_STATUS_FRAME_AVAILABLE &&
+		st != OPENJOC_STATUS_NEED_MORE_INPUT) {
+		d->failed = true;
+		return -1;
+	}
+	jocdec_pump(d);
+	return d->failed ? -1 : 1;
+}
+
 bool jocdec_send(jocdec_t *d, const uint8_t *data, size_t len) {
 	if (!d || d->failed || !data || len == 0) {
 		return false;
+	}
+	int fast = jocdec_send_base(d, data, len);
+	if (fast != 0) {
+		return fast > 0;
 	}
 	openjoc_status st = openjoc_decoder_send_packet(d->dec, data, len, OPENJOC_NO_PTS, 0);
 	if (st != OPENJOC_STATUS_OK && st != OPENJOC_STATUS_FRAME_AVAILABLE &&

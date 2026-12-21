@@ -46,14 +46,20 @@ git -C "$SRC" checkout -q -- \
 	crates/openjoc-api/src/session.rs \
 	crates/openjoc-api/src/speaker.rs \
 	crates/openjoc-api/src/tests.rs \
+	crates/openjoc-bitio/src/lib.rs \
+	crates/openjoc-capi/include/openjoc.h \
+	crates/openjoc-capi/src/lib.rs \
 	crates/openjoc-cli/src/joc_render.rs \
 	crates/openjoc-eac3/src/access_unit.rs \
 	crates/openjoc-eac3/src/audio_block.rs \
+	crates/openjoc-eac3/src/bit_allocation.rs \
 	crates/openjoc-eac3/src/lib.rs \
+	crates/openjoc-eac3/src/mantissa.rs \
 	crates/openjoc-eac3/src/single_precision_transform.rs \
 	crates/openjoc-ffmpeg/src/lib.rs \
 	crates/openjoc-joc/src/decoder.rs \
 	crates/openjoc-joc/src/lib.rs \
+	crates/openjoc-joc/src/parser.rs \
 	crates/openjoc-qmf/src/radix_four.rs \
 	crates/openjoc-render/src/final_linked_gain.rs \
 	crates/openjoc-render/src/flat7_point_renderer.rs \

@@ -272,6 +272,10 @@ static pthread_cond_t audio_cond = PTHREAD_COND_INITIALIZER;
 static audio_command_t audio_command = AUDIO_CMD_NONE;
 static audio_status_t playback_status = AUDIO_STATUS_STOPPED;
 static char current_filepath[512] = {0};
+// True while the playback thread is serving an Apple Music stream (amp://).
+// Its producer runs on the same single core, so the playback thread must not
+// sit at RT and starve the fetch/decrypt work that feeds the file it reads.
+static bool current_amp_stream = false;
 static bool play_request = false;
 // When the pending play request was made. The playback thread clears it as it
 // picks the request up, so a value that stops moving is a thread that has
@@ -1107,33 +1111,44 @@ static bool pcm_is_bluetooth(snd_pcm_t *pcm) {
 static bool playback_rt_priority;
 static bool playback_sched_chosen;
 static bool playback_sched_bluetooth;
+static bool playback_sched_amp;
 
-static void playback_scheduling_update(bool bluetooth) {
-	if (playback_sched_chosen && playback_sched_bluetooth == bluetooth) {
+static void playback_scheduling_update(bool bluetooth, bool amp_stream) {
+	if (playback_sched_chosen && playback_sched_bluetooth == bluetooth &&
+		playback_sched_amp == amp_stream) {
 		return;
 	}
 	playback_sched_chosen = true;
 	playback_sched_bluetooth = bluetooth;
+	playback_sched_amp = amp_stream;
 	bool was_rt = playback_rt_priority;
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
 	pid_t tid = (pid_t)syscall(SYS_gettid);
-	if (bluetooth) {
-		bluetooth_promote_encoder_threads();
+	if (bluetooth || amp_stream) {
+		if (bluetooth) {
+			bluetooth_promote_encoder_threads();
+		}
 		if (pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp) == 0) {
 			playback_rt_priority = false;
 			// Keep the decoder/feeder slightly ahead of UI/background CFS
 			// weight while remaining below the FIFO A2DP encoder and leaving
-			// the nice-10 producer enough CPU to decrypt the next segment.
-			// Nice -2 cannot starve a normal thread the way an RT turn can.
+			// the stream producer enough CPU to fetch and decrypt the next
+			// segment. Nice -2 cannot starve a normal thread the way an RT
+			// turn can.
 			(void)setpriority(PRIO_PROCESS, (id_t)tid, -2);
-			fprintf(stderr,
-					"audio[%ld]: Bluetooth output: playback thread yields real time to the encoder\n",
-					log_ms());
+			if (bluetooth) {
+				fprintf(stderr,
+						"audio[%ld]: Bluetooth output: playback thread yields real time to the encoder\n",
+						log_ms());
+			} else {
+				fprintf(stderr,
+						"audio[%ld]: Apple Music stream: playback thread shares the core with its producer\n",
+						log_ms());
+			}
 		} else {
-			fprintf(stderr,
-					"audio[%ld]: Bluetooth output: could not leave RT scheduling (%s)\n",
-					log_ms(), strerror(errno));
+			fprintf(stderr, "audio[%ld]: %s: could not leave RT scheduling (%s)\n", log_ms(),
+					bluetooth ? "Bluetooth output" : "Apple Music stream", strerror(errno));
 		}
 	} else {
 		(void)setpriority(PRIO_PROCESS, (id_t)tid, 0);
@@ -2525,10 +2540,12 @@ static void bt_start_probe_note(snd_pcm_t *pcm, snd_pcm_sframes_t written, int r
 	// The stock daemon can create/recreate its codec thread after PCM open
 	// and after the first RUNNING probe; keep watching while the stream runs
 	// so the encoder never stays at SCHED_OTHER because we looked too early.
+	// The walk itself (reading /proc and calling sched_setscheduler) runs on
+	// the Bluetooth worker, never here in the playback loop.
 	static long bt_promote_next_ms;
 	if (now >= bt_promote_next_ms || now < bt_promote_next_ms - 60000) {
 		bt_promote_next_ms = now + 5000;
-		bluetooth_promote_encoder_threads();
+		bluetooth_request_encoder_promote();
 	}
 
 	if (bt_start_said) {
@@ -2559,7 +2576,7 @@ static void bt_start_probe_note(snd_pcm_t *pcm, snd_pcm_sframes_t written, int r
 	if (state == SND_PCM_STATE_RUNNING) {
 		bt_start_said = true;
 		bt_start_flow_at = now + BT_START_FLOW_MS;
-		bluetooth_promote_encoder_threads();
+		bluetooth_request_encoder_promote();
 		// Asked again here so the line below reads an answer from after the
 		// stream started, not one from before the PCM was even open.
 		bluetooth_request_a2dp_streams();
@@ -2872,7 +2889,8 @@ static bool pcm_reroute(snd_pcm_t **pcm, int channels, int rate, int bits, snd_p
 	auto_set_output();
 	alsa_suspend_restore(); // also covers a route that did not need rewriting
 	*pcm = open_pcm_device(channels, rate, bits, period);
-	playback_scheduling_update(*pcm ? pcm_is_bluetooth(*pcm) : output_is_bluetooth());
+	playback_scheduling_update(*pcm ? pcm_is_bluetooth(*pcm) : output_is_bluetooth(),
+							   current_amp_stream);
 	return *pcm != NULL;
 }
 
@@ -3894,7 +3912,8 @@ static void play_wav_file(const char *filepath) {
 					snd_pcm_uframes_t new_period = period_size;
 					pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &new_period);
 					if (pcm_handle) {
-						playback_scheduling_update(pcm_is_bluetooth(pcm_handle));
+						playback_scheduling_update(pcm_is_bluetooth(pcm_handle),
+												   current_amp_stream);
 					}
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
@@ -4815,7 +4834,8 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					snd_pcm_uframes_t new_period = period_size;
 					pcm_handle = open_pcm_device(channels, out_rate, out_bits, &new_period);
 					if (pcm_handle) {
-						playback_scheduling_update(pcm_is_bluetooth(pcm_handle));
+						playback_scheduling_update(pcm_is_bluetooth(pcm_handle),
+												   current_amp_stream);
 					}
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
@@ -5345,7 +5365,8 @@ static void play_file(const char *filepath) {
 	if (!reuse_held) {
 		auto_set_output();
 	}
-	playback_scheduling_update(output_is_bluetooth());
+	current_amp_stream = ampstream_owns(filepath);
+	playback_scheduling_update(output_is_bluetooth(), current_amp_stream);
 
 	if (format == DECODE_FORMAT_UNKNOWN) {
 		play_wav_file(filepath);

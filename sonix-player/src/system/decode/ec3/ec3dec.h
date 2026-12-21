@@ -26,6 +26,10 @@ int ec3dec_probe(const uint8_t *data, int len, ec3_info_t *info);
  * syntax is recognised from the syncframe itself. Returns NULL on failure. */
 ec3dec_t *ec3dec_open(int want_eac3);
 
+/* Open without the stereo downmix layout, retaining the coded channels for
+ * JOC base-plane reconstruction. */
+ec3dec_t *ec3dec_open_native(int want_eac3);
+
 /* The output channel plan of the last decoded frame, as planar indices:
  * 0 = FL, 1 = FR, 2 = FC, 3 = LFE, 4 = BL, 5 = BR, 6 = SL, 7 = SR, 8 = BC.
  * An absent channel is -1. The caller uses this to fold a 5.1/7.1 frame down to the
@@ -39,6 +43,14 @@ void ec3dec_plan(const ec3dec_t *d, int idx[9]);
 int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
 		  const int16_t **out, int *channels, int *sample_rate,
 		  int *samples);
+
+/* Decode one syncframe into planar int16 pointers owned by the decoder
+ * (valid until the next decode call or close). `planes` receives up to eight
+ * channel pointers in the decoder's output layout. */
+int ec3dec_decode_planes(ec3dec_t *d, const uint8_t *data, int len,
+			 const int16_t *planes[8], int *channels,
+			 int *sample_rate, int *samples);
+uint64_t ec3dec_layout_mask(const ec3dec_t *d);
 
 /* Sample rate/channel count the decoder reports before the first frame. */
 int ec3dec_sample_rate(const ec3dec_t *d);

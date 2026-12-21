@@ -254,6 +254,14 @@ void openjoc_decoder_destroy(openjoc_decoder *decoder);
  * samples. Earlier returned timestamps stay unchanged. Later PTS must match
  * sample-count continuation; an unrepresentable origin/expected PTS is rejected.
  * Reset/flush/discontinuity clears the anchor. Stream-decoder rules differ. */
+/* Optional native-player fast path: the caller has already decoded the base
+ * E-AC-3 full-band PCM planes (L, R, C, Ls, Rs) with a fixed-point decoder.
+ * Each plane has the access unit's sample count; memory is borrowed only for
+ * this call. Metadata/JOC parsing and rendering remain inside OpenJOC. */
+openjoc_status openjoc_decoder_send_packet_with_base_pcm(openjoc_decoder *decoder, const uint8_t *data, size_t data_len,
+                                                        int64_t pts_samples, uint32_t flags,
+                                                        const float *const *base_channels, size_t base_channel_count,
+                                                        size_t sample_count);
 openjoc_status openjoc_decoder_send_packet(openjoc_decoder *decoder, const uint8_t *data, size_t data_len, int64_t pts_samples, uint32_t flags);
 /* An actual output PTS equal to OPENJOC_NO_PTS is unrepresentable in C:
  * receive returns RENDER_ERROR without writing output and requires reset/flush. */
