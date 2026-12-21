@@ -231,7 +231,7 @@ $(BUILD)/test_sdbench: $(SDBENCH_SRC) $(ROOT)/src/system/device/sdbench.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(SDBENCH_SRC) $(LDFLAGS) $(LDLIBS)
 
 # Every sd_health_* literal used by the page must be present, with a value, in
-# all eleven shipped language files; no stale keys and no silent truncation at
+# all twelve shipped language files; no stale keys and no silent truncation at
 # lang.c's MAX_ENTRIES. The rest of the INIs have historical language-specific
 # keys, so this check is deliberately scoped to the new page.
 sdhealth-keys:
@@ -469,6 +469,20 @@ $(BUILD)/test_usbdac_gadget: test_usbdac_gadget.c $(ROOT)/src/system/audio/usbda
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_usbdac_gadget.c $(LDFLAGS) $(LDLIBS)
 
+# The stock sys_server request wire format, against the real client with its
+# socket calls wrapped. In particular, a command's NUL is not transmitted:
+# sys_server zeroes its receive buffer, and DLNA's length-based name escaping
+# otherwise turns the renderer launch into an invalid shell command.
+.PHONY: sysserver
+sysserver: $(BUILD)/test_sysserver
+	$(BUILD)/test_sysserver
+
+$(BUILD)/test_sysserver: test_sysserver.c $(ROOT)/src/system/device/sysserver.c \
+                         $(ROOT)/src/system/device/sysserver.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_sysserver.c $(ROOT)/src/system/device/sysserver.c \
+		$(LDFLAGS) -Wl,--wrap=socket,--wrap=connect,--wrap=send,--wrap=recv,--wrap=close $(LDLIBS)
+
 # The Wi-Fi worker's hidden-network join: the real wifi.c against a fake
 # wpa_cli on PATH (see test_wifi.c). Plain C, no LVGL and no radio.
 WIFI_SRC = test_wifi.c $(ROOT)/src/system/net/wifi.c
@@ -612,18 +626,22 @@ $(BUILD)/test_wifitransfer_server: $(WIFITRANSFER_SRC) $(ROOT)/src/system/net/we
 # Casting to a renderer, against a real one: the Python side answers SSDP,
 # describes itself, takes the DIDL and then fetches the track the way a
 # television does -- ranges, DLNA headers, and a second connection while the
-# first is still reading. Only Wi-Fi's interface address is substituted.
+# first is still reading. Wi-Fi's address and the renderer UUID path are
+# substituted; the separate FLAC-to-WAV fallback is stubbed, not tested here.
 DLNACAST_SRC = test_dlna_cast.c $(ROOT)/src/system/remote/dlna_cast.c \
                $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
                $(ROOT)/src/system/core/config.c $(ROOT)/src/system/image/png_scaled.c
+DLNACAST_TEST_UUID := $(abspath $(BUILD)/dlna-cast-test-uuid)
 .PHONY: dlnacast
 dlnacast: $(BUILD)/test_dlna_cast
 	python3 run_dlna_cast_tests.py $(BUILD)/test_dlna_cast
 
 $(BUILD)/test_dlna_cast: $(DLNACAST_SRC) $(ROOT)/src/system/remote/dlna_cast.h \
+                         $(ROOT)/src/system/remote/dlna.h $(ROOT)/src/system/decode/decode.h \
                          $(ROOT)/src/system/net/http.h $(ROOT)/src/system/net/wifi.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(DLNACAST_SRC) $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DDLNA_UUID_PATH='"$(DLNACAST_TEST_UUID)"' \
+		-o $@ $(DLNACAST_SRC) $(LDFLAGS) $(LDLIBS)
 
 # Bluetooth's real A2DP-direction decision, startup wait policy and D-Bus
 # signal cache, with fake controller/process state. No radio or ALSA required.
@@ -1446,7 +1464,7 @@ CHARGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(CHARGE_SRC)) \
              $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
 
 # The LRCLIB results list, preview and Apply flow on the 240x320 panel across
-# all eleven shipped languages and all five V1 palettes.
+# all twelve shipped languages and all five V1 palettes.
 LYRICSEARCH_SRC = $(ROOT)/tests/ui/test_lyricsearch.c \
                   $(ROOT)/src/gui/nowplaying/lyricsearch.c \
                   $(ROOT)/src/gui/shell/settingsrow.c \
@@ -1816,16 +1834,8 @@ $(BUILD)/test_stockkeys_ui: $(ROOT)/build_gen/streamkeys_key.h $(STOCKKEYS_UI_OB
 
 .PHONY: ui
 ui: wifitransfer-ui batteryprofile-ui sdhealth-ui sdhealth-keys musictiles
-ui: $(BUILD)/test_sleeve_hold
-# The PEQ profiles suite waits out of the run: upstream's Automatic Level
-# commit (40580ed4) left its band-entry assertions failing against its own
-# page, and nothing this branch carries touches that code. Rejoin it when
-# upstream's pair runs green.
-# The tools suite waits out for the same reason: its tapedeck pads read four
-# pixels short on the V1 layout since the metronome removal (55fad0be) --
-# the page and its test last changed there, nothing this branch carries
-# touches either, and the assertion fails identically at 1.7.10.1.
-ui: $(BUILD)/test_browser_grid $(BUILD)/test_qobuzgenregrid $(BUILD)/test_main_menu $(BUILD)/test_screensaver $(BUILD)/test_wifi_pages $(BUILD)/test_chargescreen $(BUILD)/test_power_display $(BUILD)/test_touch_wake $(BUILD)/test_lyricsearch $(BUILD)/test_games $(BUILD)/test_quickpanel_layout $(BUILD)/test_bootlogo $(BUILD)/test_btreceiversession $(BUILD)/test_home_swipe $(BUILD)/test_switcher_scroll $(BUILD)/test_corners $(BUILD)/test_playbutton $(BUILD)/test_musicsettings_rows $(BUILD)/test_albumgrid_ui $(BUILD)/test_stats $(BUILD)/test_volume_overlay $(BUILD)/test_playerdeck $(BUILD)/test_vinylayout $(BUILD)/test_stickerlayout $(BUILD)/test_waveform_overlay $(BUILD)/test_hiresbadge_ui $(BUILD)/test_statusbar_ui $(BUILD)/test_stockkeys_ui $(BUILD)/test_tidal_pages $(BUILD)/test_tidal_playlist_add $(BUILD)/test_soundcloud_pages $(BUILD)/test_qobuz_pages $(BUILD)/test_jellyfin_pages $(BUILD)/test_fwupdate $(BUILD)/test_ota_auto $(BUILD)/test_system_devmode $(BUILD)/test_liquidglass $(BUILD)/test_coverflow_glass $(BUILD)/test_search_page
+ui: $(BUILD)/test_ytmusic_pages $(BUILD)/test_sleeve_hold
+ui: $(BUILD)/test_browser_grid $(BUILD)/test_qobuzgenregrid $(BUILD)/test_main_menu $(BUILD)/test_screensaver $(BUILD)/test_tools_pages $(BUILD)/test_wifi_pages $(BUILD)/test_chargescreen $(BUILD)/test_power_display $(BUILD)/test_touch_wake $(BUILD)/test_lyricsearch $(BUILD)/test_games $(BUILD)/test_peq_profiles $(BUILD)/test_quickpanel_layout $(BUILD)/test_bootlogo $(BUILD)/test_btreceiversession $(BUILD)/test_home_swipe $(BUILD)/test_switcher_scroll $(BUILD)/test_corners $(BUILD)/test_playbutton $(BUILD)/test_musicsettings_rows $(BUILD)/test_albumgrid_ui $(BUILD)/test_stats $(BUILD)/test_volume_overlay $(BUILD)/test_playerdeck $(BUILD)/test_vinylayout $(BUILD)/test_stickerlayout $(BUILD)/test_waveform_overlay $(BUILD)/test_hiresbadge_ui $(BUILD)/test_statusbar_ui $(BUILD)/test_stockkeys_ui $(BUILD)/test_tidal_pages $(BUILD)/test_tidal_playlist_add $(BUILD)/test_soundcloud_pages $(BUILD)/test_qobuz_pages $(BUILD)/test_jellyfin_pages $(BUILD)/test_fwupdate $(BUILD)/test_ota_auto $(BUILD)/test_system_devmode $(BUILD)/test_liquidglass $(BUILD)/test_coverflow_glass $(BUILD)/test_search_page
 	$(BUILD)/test_sleeve_hold ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_qobuzgenregrid
 	$(BUILD)/test_main_menu ../../sonix-packer/assets/V1/usr/resource/sonix/language
@@ -1867,6 +1877,7 @@ ui: $(BUILD)/test_browser_grid $(BUILD)/test_qobuzgenregrid $(BUILD)/test_main_m
 	$(BUILD)/test_tidal_playlist_add ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_soundcloud_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_qobuz_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+	$(BUILD)/test_ytmusic_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_jellyfin_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
 	$(BUILD)/test_fwupdate
 	$(BUILD)/test_ota_auto
@@ -1904,6 +1915,36 @@ $(BUILD)/test_wifitransfer_ui: $(WIFITRANSFER_UI_OBJ)
 $(BUILD)/test_tidal_pages: $(TIDALPAGE_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
+# The YouTube Music home page: the same tiled grid as Qobuz's, with tiles in the
+# order the arrangement page left them. The client under the page is a stub, as
+# the others are; the page and the shell are the real ones.
+YTMUSICPAGE_SRC = $(ROOT)/tests/ui/test_ytmusic_pages.c \
+                     $(ROOT)/src/gui/streaming/ytmusicpage.c \
+                     $(ROOT)/src/gui/streaming/soundcloud_icon.c \
+                     $(ROOT)/src/gui/streaming/jellyfin_icon.c \
+                     $(ROOT)/src/gui/shell/settingsrow.c \
+                     $(ROOT)/src/gui/shell/gridpage.c $(ROOT)/src/gui/shell/glassicons.c \
+                     $(ROOT)/src/gui/shell/keyboard.c \
+                     $(ROOT)/src/gui/shell/popover.c \
+                     $(ROOT)/src/gui/shell/spinner.c \
+                     $(ROOT)/src/gui/shell/theme.c \
+                     $(ROOT)/src/gui/shell/icons.c \
+                     $(ROOT)/src/gui/board_profile.c \
+                     $(ROOT)/src/system/input/kblayout.c \
+                     $(ROOT)/src/system/core/config.c \
+                     $(ROOT)/src/system/core/lang.c \
+                     $(ROOT)/src/system/core/utils.c $(ROOT)/tests/ui/glassbg_stub.c
+YTMUSICPAGE_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(YTMUSICPAGE_SRC)) \
+                     $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))
+
+.PHONY: ytmusic-ui
+ytmusic-ui: $(BUILD)/test_ytmusic_pages
+	$(BUILD)/test_ytmusic_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
+
+$(BUILD)/test_ytmusic_pages: $(YTMUSICPAGE_OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+-include $(YTMUSICPAGE_OBJ:.o=.d)
+
 $(BUILD)/ui/src/gui/library/playlistpage.o: UI_CFLAGS += -Wno-missing-field-initializers -Wno-error=format-truncation
 
 $(BUILD)/test_tidal_playlist_add: $(TIDALPLADD_OBJ)
@@ -1914,6 +1955,11 @@ $(BUILD)/test_tidal_playlist_add: $(TIDALPLADD_OBJ)
 # snprintf() cuts them short where they are not. That stays a warning for this
 # one object, as it does for the tag and cover tests above.
 $(BUILD)/ui/src/gui/streaming/tidalpage.o: UI_CFLAGS += -Wno-error=format-truncation
+
+# ytmusicpage.c carries the same snprintf()-may-truncate warnings as Tidal's
+# search code, partial popover_item_t initializers, and LVGL calls the 9.6
+# headers mark deprecated; all three are warnings in the firmware build too.
+$(BUILD)/ui/src/gui/streaming/ytmusicpage.o: UI_CFLAGS += -Wno-error=format-truncation -Wno-error=missing-field-initializers -Wno-error=deprecated-declarations
 
 $(BUILD)/test_lyricsearch: $(LYRICSEARCH_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS) $(LDLIBS)
@@ -2018,7 +2064,7 @@ $(BUILD)/test_ota_auto: $(OTAAUTO_UI_OBJ)
 
 # Settings -> System -> Developer mode toggle: real systempage.c + settings.c
 # on the V1 LVGL layout, covering toggle persistence, Developer options row
-# visibility, scroll clamping, 5-tap sync and all 11 shipped languages.
+# visibility, scroll clamping, 5-tap sync and all 12 shipped languages.
 SYSTEM_DEVMODE_UI_SRC = $(ROOT)/tests/ui/test_system_devmode.c \
                         $(ROOT)/src/gui/settings/systempage.c \
                         $(ROOT)/src/gui/settings/settings.c \

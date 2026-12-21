@@ -448,7 +448,8 @@ ICONS = [
 # weight in the binary and nothing else.
 MAIN_MENU_ICON_SIZE = 128
 SECTION_ICON_SIZE = 112
-# The SoundCloud, Subsonic, Radio and Qobuz home cards are the same size and
+# The SoundCloud, Subsonic, Radio, Qobuz and YouTube Music home cards are the same
+# size and
 # draw their picture at this size, so both their artwork and the flat themes'
 # glyphs are rendered at it rather than scaled at run time. The glyphs are a
 # little smaller than the artwork: a white line drawing of the same box reads
@@ -505,12 +506,15 @@ COLOR_ICONS = [
     ("repeat.svg", "sc_reposts_glyph", HOME_TILE_GLYPH_SIZE),
     ("files-playlist.svg", "sc_playlists_glyph", HOME_TILE_GLYPH_SIZE),
     ("music-settings.svg", "sc_account_glyph", HOME_TILE_GLYPH_SIZE),
-    # The same four Subsonic tiles in the flat themes, whose cards put the
+    # The Subsonic home tiles in the flat themes, whose cards put the
     # glyph on its own rather than inside an illustration.
     ("music-settings.svg", "sub_server_glyph", HOME_TILE_GLYPH_SIZE),
     ("wifi-high.svg", "sub_test_glyph", HOME_TILE_GLYPH_SIZE),
     ("folder.svg", "sub_folders_glyph", HOME_TILE_GLYPH_SIZE),
     ("artist.svg", "sub_artists_glyph", HOME_TILE_GLYPH_SIZE),
+    ("music-note.svg", "sub_songs_glyph", HOME_TILE_GLYPH_SIZE),
+    ("album.svg", "sub_albums_glyph", HOME_TILE_GLYPH_SIZE),
+    ("list-music.svg", "sub_playlists_glyph", HOME_TILE_GLYPH_SIZE),
     # The Radio home page's four tiles, same treatment: the flat themes draw the
     # glyph itself, at the size the card gives it.
     ("globe.svg", "radio_language_glyph", HOME_TILE_GLYPH_SIZE),
@@ -523,18 +527,27 @@ COLOR_ICONS = [
     ("album.svg", "qobuz_albums_glyph", HOME_TILE_GLYPH_SIZE),
     ("files-playlist.svg", "qobuz_playlists_glyph", HOME_TILE_GLYPH_SIZE),
     ("music-note.svg", "qobuz_genres_glyph", HOME_TILE_GLYPH_SIZE),
+    # The YouTube Music home page's four cards: one glyph per destination,
+    # the flat themes' counterpart to the illustrations below.
+    ("globe.svg", "yt_explore_glyph", HOME_TILE_GLYPH_SIZE),
+    ("chart-column.svg", "yt_charts_glyph", HOME_TILE_GLYPH_SIZE),
+    ("heart-outline.svg", "yt_favourites_glyph", HOME_TILE_GLYPH_SIZE),
+    ("podcast-list.svg", "yt_podcasts_glyph", HOME_TILE_GLYPH_SIZE),
     # The four tiles on the SoundCloud home page. Emitted at the size those
     # cards draw them, so the player never has to resample the artwork.
     ("sc-likes.png", "menu_sc_likes", HOME_TILE_SIZE),
     ("sc-reposts.png", "menu_sc_reposts", HOME_TILE_SIZE),
     ("sc-playlists.png", "menu_sc_playlists", HOME_TILE_SIZE),
     ("sc-account.png", "menu_sc_account", HOME_TILE_SIZE),
-    # The four tiles on the Subsonic home page, drawn by the same card recipe
+    # The tiles on the Subsonic home page, drawn by the same card recipe
     # and rendered at the size those cards draw them.
     ("sub-server.png", "menu_sub_server", HOME_TILE_SIZE),
     ("sub-test.png", "menu_sub_test", HOME_TILE_SIZE),
     ("sub-folders.png", "menu_sub_folders", HOME_TILE_SIZE),
     ("sub-artists.png", "menu_sub_artists", HOME_TILE_SIZE),
+    ("sub-songs.png", "menu_sub_songs", HOME_TILE_SIZE),
+    ("sub-albums.png", "menu_sub_albums", HOME_TILE_SIZE),
+    ("sub-playlists.png", "menu_sub_playlists", HOME_TILE_SIZE),
     # The four tiles on the Radio home page: Language, Country, Genre and
     # Flylo's favs, drawn by the same card recipe.
     ("radio-language.png", "menu_radio_language", HOME_TILE_SIZE),
@@ -547,6 +560,12 @@ COLOR_ICONS = [
     ("qobuz-albums.png", "menu_qobuz_albums", HOME_TILE_SIZE),
     ("qobuz-playlists.png", "menu_qobuz_playlists", HOME_TILE_SIZE),
     ("qobuz-genres.png", "menu_qobuz_genres", HOME_TILE_SIZE),
+    # The four tiles on the YouTube Music home page: Explore, Top songs, the
+    # player's own favourites and Podcasts, drawn by the same card recipe.
+    ("yt-explore.png", "menu_yt_explore", HOME_TILE_SIZE),
+    ("yt-charts.png", "menu_yt_charts", HOME_TILE_SIZE),
+    ("yt-favourites.png", "menu_yt_favourites", HOME_TILE_SIZE),
+    ("yt-podcasts.png", "menu_yt_podcasts", HOME_TILE_SIZE),
     ("audiobooks.png", "menu_audiobooks", MAIN_MENU_ICON_SIZE),
     ("audiobook-library.png", "menu_audiobook_library", SECTION_ICON_SIZE),
     ("audiobook-series.png", "menu_audiobook_series", SECTION_ICON_SIZE),

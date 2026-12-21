@@ -89,6 +89,7 @@
 #include "src/gui/shell/welcome.h"
 #include "src/gui/streaming/streaming.h"
 #include "src/gui/shell/switcher.h"
+#include "src/gui/nowplaying/player.h"
 #include "src/gui/settings/timeset.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/icons.h"
@@ -597,6 +598,9 @@ static void key_async_cb(void *user_data) {
 	case GUI_KEY_VOL_UP:
 	case GUI_KEY_VOL_DOWN:
 		break; // answered and returned at the top of this function
+	case GUI_KEY_BACK: switcher_navigate_back(); return;
+	case GUI_KEY_HOME: switcher_navigate_home(); return;
+	case GUI_KEY_PLAYER: player_sheet_open(true); return;
 	}
 
 	switch (key) {
@@ -614,6 +618,10 @@ static void key_async_cb(void *user_data) {
 	case GUI_KEY_VOL_UP:
 	case GUI_KEY_VOL_DOWN:
 		break; // answered at the top, before anything could claim them
+	case GUI_KEY_BACK:
+	case GUI_KEY_HOME:
+	case GUI_KEY_PLAYER:
+		break; // handled before transport actions above
 	}
 }
 
@@ -684,7 +692,13 @@ void gui_init(gui_config_t *cfg) {
 	// through. Built before any screen so it is already there when the first
 	// one is drawn; it follows the palette and the playing sleeve from here on.
 	// The saved background choice is read first, so the first frame already
-	// wears the user's picture when one was chosen.
+	// wears the user's picture when one was chosen. That needs the card root
+	// handed over before glass_init() paints: given it only when the picker
+	// page is built (glassbgpage_init, below), the chosen picture is decoded
+	// only after the first frame and the supplied art flickers in its place
+	// first. Here the read happens while the boot frame still covers the
+	// panel, so the picture is on the glass from the first frame.
+	glassbg_set_root(cfg->sd_root_path);
 	glassbg_init();
 	glass_init();
 

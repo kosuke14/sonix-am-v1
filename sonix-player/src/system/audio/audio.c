@@ -1100,8 +1100,8 @@ static bool pcm_is_bluetooth(snd_pcm_t *pcm) {
 // normal priority, sharing the core fairly with the encoder and interface.
 // Do not raise bluealsa itself to FIFO: it runs several threads (manager,
 // transport and codec), and making all of them real-time let the encoder or
-// manager starve the UI and playback thread on this single core. The deep
-// Raising only stock bluealsa's ba-a2dp-* codec threads to FIFO (see
+// manager starve the UI and playback thread on this single core. Raising only
+// stock bluealsa's ba-a2dp-* codec threads to FIFO (see
 // bluetooth_promote_encoder_threads) gives the encoder its packet deadline
 // without promoting the manager/transport threads that froze the player.
 static bool playback_rt_priority;
