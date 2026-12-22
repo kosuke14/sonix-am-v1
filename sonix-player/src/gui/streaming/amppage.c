@@ -2007,7 +2007,11 @@ static lv_obj_t *make_list_row(const char *title_txt, const char *sub_txt,
 		lv_obj_set_style_arc_color(ring, theme()->surface_pressed, 0);
 		lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, 0);
 		lv_obj_set_style_arc_color(ring, theme()->accent, LV_PART_INDICATOR);
-		lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
+		// The indicator is the filled progress share: it must stay opaque for
+		// lv_arc to draw it (a transparent LV_PART_INDICATOR suppresses the
+		// arc). The whole widget starts hidden, so an empty 0-value ring
+		// draws nothing anyway.
+		lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_INDICATOR);
 		lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
 		lv_obj_set_style_pad_all(ring, 0, 0);
 		lv_obj_set_hidden(ring, true);

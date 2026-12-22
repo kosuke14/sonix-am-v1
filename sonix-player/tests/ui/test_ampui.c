@@ -1111,6 +1111,9 @@ static void test_download_progress_ring(void) {
 		lv_timer_handler();
 	}
 	assert(!lv_obj_is_hidden(ring));
+	// The indicator draws only when its arc opacity is above LV_OPA_MIN;
+	// the progress fill must be visible, not just the static background.
+	assert(lv_obj_get_style_arc_opa(ring, LV_PART_INDICATOR) > LV_OPA_MIN);
 	assert(lv_arc_get_value(ring) == 0);
 
 	test_ampkeep_fake_percent = 40;
