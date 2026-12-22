@@ -45,10 +45,21 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static bool running;
 static char last_error_text[192];
+// The per-track download the UI's progress ring reflects: the song identity
+// and a segment share, valid while `running` is set.
+static char download_song_id[128];
+static int download_percent;
 
 static void remember_error(const char *message) {
 	pthread_mutex_lock(&lock);
 	snprintf(last_error_text, sizeof(last_error_text), "%s", message ? message : "");
+	pthread_mutex_unlock(&lock);
+}
+
+static void set_download_progress(const char *id, int percent) {
+	pthread_mutex_lock(&lock);
+	snprintf(download_song_id, sizeof(download_song_id), "%s", id ? id : "");
+	download_percent = percent;
 	pthread_mutex_unlock(&lock);
 }
 
@@ -65,6 +76,21 @@ bool ampkeep_album_busy(void) {
 	bool busy = g_album_running;
 	pthread_mutex_unlock(&lock);
 	return busy;
+}
+
+void ampkeep_download_status(char *id, size_t id_size, int *percent, bool *active) {
+	pthread_mutex_lock(&lock);
+	bool mid = running && download_song_id[0];
+	if (id && id_size) {
+		snprintf(id, id_size, "%s", mid ? download_song_id : "");
+	}
+	if (percent) {
+		*percent = mid ? download_percent : 0;
+	}
+	if (active) {
+		*active = mid;
+	}
+	pthread_mutex_unlock(&lock);
 }
 
 bool ampkeep_last_error(char *out, size_t out_size) {
@@ -858,6 +884,9 @@ static void *keep_worker(void *arg) {
 	bool notify_result = job->notify_result;
 	free(job);
 
+	const char *dl_ident = song.play_id[0] ? song.play_id : song.id;
+	set_download_progress(dl_ident, 0);
+
 	char error[192] = "";
 	char path[768];
 	bool ok = destination_path(&song, path, sizeof(path)) && make_dirs(path);
@@ -1226,12 +1255,20 @@ static void *keep_worker(void *arg) {
 		snprintf(error, sizeof(error), "amp_out_of_memory");
 		ok = false;
 	}
+	set_download_progress(dl_ident, 4);
 	for (int i = 0; ok && i < list.count; i++) {
 		const char *key_uri = amphls_key_for(&list, i);
 		if (!key_uri[0]) {
 			snprintf(error, sizeof(error), "amp_segment_unkeyed");
 			ok = false;
 			break;
+		}
+		if (list.count > 0) {
+			// The ring means "segments landed so far": a coarse but honest
+			// share of the track, from the dispatch+init work at a few
+			// percent through the last segment just short of the finish.
+			set_download_progress(dl_ident,
+								  4 + (int)((90LL * i) / (long)list.count));
 		}
 		char range_hdr[96] = {0};
 		if (list.segments[i].has_range && list.segments[i].range_length > 0) {
@@ -1598,8 +1635,15 @@ static void *keep_worker(void *arg) {
 		fprintf(stderr, "ampkeep: could not save '%s': %s\n", song.title, error);
 	}
 	remember_error(ok ? "" : error);
+	if (ok) {
+		// The last percent before the worker clears: the ring fills, then
+		// the download becomes just another file on the card.
+		set_download_progress(dl_ident, 100);
+	}
 	pthread_mutex_lock(&lock);
 	running = false;
+	download_song_id[0] = '\0';
+	download_percent = 0;
 	pthread_mutex_unlock(&lock);
 	if (notify_result) {
 		gui_notify_popup(ok ? "amp_keep_done" : (error[0] ? error : "amp_keep_failed"));

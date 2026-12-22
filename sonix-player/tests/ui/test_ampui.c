@@ -415,11 +415,27 @@ bool ampkeep_album(const ampapi_song_t *songs, int count) {
 	(void)songs; (void)count;
 	return true;
 }
-bool ampkeep_busy(void) { return false; }
+// Controllable knobs for the download-progress ring regression: the test
+// drives ampkeep's status directly instead of running a real download.
+static bool test_ampkeep_fake_active;
+static char test_ampkeep_fake_id[128];
+static int test_ampkeep_fake_percent;
+bool ampkeep_busy(void) { return test_ampkeep_fake_active; }
 bool ampkeep_album_busy(void) { return false; }
 bool ampkeep_last_error(char *out, size_t out_size) {
 	if (out && out_size) { out[0] = '\0'; }
 	return false;
+}
+void ampkeep_download_status(char *id, size_t id_size, int *percent, bool *active) {
+	if (id && id_size) {
+		snprintf(id, id_size, "%s", test_ampkeep_fake_active ? test_ampkeep_fake_id : "");
+	}
+	if (percent) {
+		*percent = test_ampkeep_fake_active ? test_ampkeep_fake_percent : 0;
+	}
+	if (active) {
+		*active = test_ampkeep_fake_active;
+	}
 }
 void playlist_set_mode(playback_mode_t mode) { (void)mode; }
 
@@ -1059,6 +1075,80 @@ static void test_library_album_show_in_apple_music(void) {
 	printf("PASS library album three-dot opens the catalog album page\n");
 }
 
+// The Apple Music download-progress ring: while the keep worker writes a
+// track to the card its row shows a trailing-edge arc that advances 0..100,
+// and every other row's ring stays hidden. The stub drives the ampkeep
+// status directly, and the 500 ms poll tick picks it up.
+static void test_download_progress_ring(void) {
+	test_signed_in = true;
+	test_ampkeep_fake_active = false;
+	test_ampkeep_fake_id[0] = '\0';
+	test_ampkeep_fake_percent = 0;
+	load_main_again();
+	lv_obj_t *lib_tab = button_with_label(lv_screen_active(), tr("amp_tab_library"));
+	assert(lib_tab);
+	press(lib_tab);
+	lv_obj_t *songs_kind = button_with_label(lv_screen_active(), tr("amp_kind_songs"));
+	assert(songs_kind);
+	press(songs_kind);
+	assert(wait_for_text("Library Song"));
+
+	// Every track row carries a ring, hidden until the worker claims it.
+	lv_obj_t *row = button_with_label(lv_screen_active(), "Library Song");
+	assert(row);
+	lv_obj_t *ring = child_of_type(row, &lv_arc_class);
+	assert(ring);
+	assert(lv_obj_is_hidden(ring));
+
+	// The worker starts the library song (identity matches on its play id):
+	// the ring appears at 0 and follows the reported share. Six 100 ms ticks
+	// cross the 500 ms poll period.
+	test_ampkeep_fake_active = true;
+	snprintf(test_ampkeep_fake_id, sizeof(test_ampkeep_fake_id), "%s", "12345");
+	test_ampkeep_fake_percent = 0;
+	for (int i = 0; i < 6; i++) {
+		lv_tick_inc(100);
+		lv_timer_handler();
+	}
+	assert(!lv_obj_is_hidden(ring));
+	assert(lv_arc_get_value(ring) == 0);
+
+	test_ampkeep_fake_percent = 40;
+	for (int i = 0; i < 6; i++) {
+		lv_tick_inc(100);
+		lv_timer_handler();
+	}
+	assert(lv_arc_get_value(ring) == 40);
+
+	test_ampkeep_fake_percent = 100;
+	for (int i = 0; i < 6; i++) {
+		lv_tick_inc(100);
+		lv_timer_handler();
+	}
+	assert(lv_arc_get_value(ring) == 100);
+	assert(!lv_obj_is_hidden(ring));
+
+	// Another track is the one being written: this row's ring stays hidden.
+	test_ampkeep_fake_active = true;
+	snprintf(test_ampkeep_fake_id, sizeof(test_ampkeep_fake_id), "%s", "999999");
+	test_ampkeep_fake_percent = 50;
+	for (int i = 0; i < 6; i++) {
+		lv_tick_inc(100);
+		lv_timer_handler();
+	}
+	assert(lv_obj_is_hidden(ring));
+
+	// The worker finishes: every ring clears with it.
+	test_ampkeep_fake_active = false;
+	for (int i = 0; i < 6; i++) {
+		lv_tick_inc(100);
+		lv_timer_handler();
+	}
+	assert(lv_obj_is_hidden(ring));
+	printf("PASS download progress ring on track rows\n");
+	test_ampkeep_fake_active = false;
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	char card[] = "/tmp/sonix-ampui-XXXXXX";
@@ -1086,6 +1176,7 @@ int main(int argc, char **argv) {
 	test_search_pills_menus_and_artist_pages();
 	test_library_artist_show_in_apple_music();
 	test_library_album_show_in_apple_music();
+	test_download_progress_ring();
 
 	printf("ampui tests passed\n");
 	return 0;

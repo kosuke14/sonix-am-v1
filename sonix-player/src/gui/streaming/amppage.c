@@ -254,6 +254,7 @@ static lv_obj_t *list_play_btn, *list_shuffle_btn, *list_more_btn, *list_close_b
 static lv_obj_t *list_rows_obj[AMP_PAGE_MAX];
 static lv_obj_t *list_rows_check[AMP_PAGE_MAX];
 static lv_obj_t *list_rows_menu[AMP_PAGE_MAX];
+static lv_obj_t *list_rows_ring[AMP_PAGE_MAX];
 static uint8_t list_sel[AMP_PAGE_MAX];
 static int list_sel_count;
 static bool list_selecting;
@@ -1532,6 +1533,7 @@ static void list_clear(list_view_t view) {
 		list_rows_obj[i] = NULL;
 		list_rows_check[i] = NULL;
 		list_rows_menu[i] = NULL;
+		list_rows_ring[i] = NULL;
 	}
 	art_forget_rows();
 	list_more_row = NULL;
@@ -1862,10 +1864,13 @@ static void row_menu_cb(lv_event_t *e);
 static void row_long_pressed_cb(lv_event_t *e);
 
 // Returns the row; the thumbnail widget (when a cover was asked for) is
-// remembered for the art pipeline.
+// remembered for the art pipeline. `with_ring` reserves the trailing-edge
+// download-progress ring (track lists), hidden until the keep worker claims
+// this row from the 500 ms poll.
 static lv_obj_t *make_list_row(const char *title_txt, const char *sub_txt,
 							   const lv_image_dsc_t *icon_src, theme_semantic_t tone,
-							   const char *cover_url, bool with_chevron, lv_event_cb_t click_cb,
+							   const char *cover_url, bool with_chevron,
+							   bool with_ring, lv_event_cb_t click_cb,
 							   int index) {
 	bool compact = bp_is_tempotec_v1();
 	bool flat = compact && theme_uses_function_glyphs();
@@ -1977,6 +1982,36 @@ static lv_obj_t *make_list_row(const char *title_txt, const char *sub_txt,
 		icon_box(chev, &icon_chevron_right, compact ? 16 : 20);
 		lv_obj_set_style_image_recolor(chev, theme()->text_secondary, 0);
 		lv_obj_set_style_image_recolor_opa(chev, LV_OPA_COVER, 0);
+	}
+
+	// The per-track download ring, Apple Music's trailing-edge affinity.
+	// It sits just before the ellipsis and stays hidden until the keep
+	// worker's 500 ms poll claims this row as the track being written to
+	// the card; then the same tick advances it 0..100 and hides every other
+	// row's ring again. A reserved slot always exists on track lists so the
+	// poll never allocates mid-download.
+	lv_obj_t *ring = NULL;
+	if (with_ring && index >= 0 && index < AMP_PAGE_MAX) {
+		ring = lv_arc_create(row);
+		int ring_sz = compact ? 30 : 40;
+		lv_obj_set_size(ring, ring_sz, ring_sz);
+		lv_arc_set_rotation(ring, 270);
+		lv_arc_set_bg_angles(ring, 0, 360);
+		lv_arc_set_range(ring, 0, 100);
+		lv_arc_set_value(ring, 0);
+		lv_obj_remove_style(ring, NULL, LV_PART_KNOB);
+		lv_obj_set_clickable(ring, false);
+		lv_obj_set_event_bubble(ring, true);
+		lv_obj_set_style_arc_width(ring, compact ? 3 : 4, 0);
+		lv_obj_set_style_arc_width(ring, compact ? 3 : 4, LV_PART_INDICATOR);
+		lv_obj_set_style_arc_color(ring, theme()->surface_pressed, 0);
+		lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, 0);
+		lv_obj_set_style_arc_color(ring, theme()->accent, LV_PART_INDICATOR);
+		lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
+		lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_pad_all(ring, 0, 0);
+		lv_obj_set_hidden(ring, true);
+		list_rows_ring[index] = ring;
 	}
 
 	// Per-item options live behind the row's own vertical ellipsis. Long press
@@ -3143,7 +3178,8 @@ static void add_list_rows(int from, int to) {
 		char art[QOBUZART_URL_MAX];
 		row_art_url(&shown[i], art, sizeof(art));
 		const char *sub = shown[i].artist[0] ? shown[i].artist : shown[i].album;
-		make_list_row(shown[i].title, sub, icon, tone, art, chevron, row_cb, i);
+		make_list_row(shown[i].title, sub, icon, tone, art, chevron,
+					  view_is_track_list(view_kind), row_cb, i);
 	}
 }
 
@@ -3198,6 +3234,7 @@ static void rebuild_list(void) {
 		list_rows_obj[i] = NULL;
 		list_rows_check[i] = NULL;
 		list_rows_menu[i] = NULL;
+		list_rows_ring[i] = NULL;
 	}
 	art_forget_rows();
 	list_more_row = NULL;
@@ -4375,6 +4412,41 @@ static void radio_refill_tick(void) {
 	}
 }
 
+// The download-progress ring on the track rows: the keep worker reports the
+// song it is writing to the card (album batches run one track at a time, so
+// there is at most one), and the 500 ms poll moves that row's arc to its
+// segment share while every other row's ring stays hidden. Once the worker
+// clears, all the rings hide again and the finished track is whatever the
+// library makes of it.
+static void update_download_rings(void) {
+	char dl_id[128];
+	int dl_pct = 0;
+	bool dl_running = false;
+	ampkeep_download_status(dl_id, sizeof(dl_id), &dl_pct, &dl_running);
+	int dl_index = -1;
+	if (dl_running && dl_id[0] && view_is_track_list(view_kind)) {
+		for (int i = 0; i < shown_count && i < AMP_PAGE_MAX; i++) {
+			if ((shown[i].play_id[0] && strcmp(shown[i].play_id, dl_id) == 0) ||
+				(shown[i].id[0] && strcmp(shown[i].id, dl_id) == 0)) {
+				dl_index = i;
+				break;
+			}
+		}
+	}
+	for (int i = 0; i < AMP_PAGE_MAX; i++) {
+		lv_obj_t *ring = list_rows_ring[i];
+		if (!ring) {
+			continue;
+		}
+		if (i == dl_index) {
+			lv_arc_set_value(ring, dl_pct);
+			lv_obj_set_hidden(ring, false);
+		} else {
+			lv_obj_set_hidden(ring, true);
+		}
+	}
+}
+
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
 	pthread_mutex_lock(&job_lock);
@@ -4600,4 +4672,5 @@ static void poll_cb(lv_timer_t *timer) {
 		}
 	}
 	radio_refill_tick();
+	update_download_rings();
 }

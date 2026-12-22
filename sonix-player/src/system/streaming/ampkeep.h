@@ -40,6 +40,15 @@ bool ampkeep_album(const ampapi_song_t *songs, int count);
 bool ampkeep_busy(void);
 bool ampkeep_album_busy(void);
 
+// The per-track download in flight, for the list row's progress ring. Album
+// batches still run one track at a time, so this is always the currently
+// written track. When a per-track worker is mid-download `running` is true,
+// `id` is the song's identity (the catalogue Adam id, else the play id --
+// match it against the row's id *or* play_id) and `percent` advances 0..100
+// as its segments land. When nothing is being downloaded `running` is false
+// and `id` is emptied.
+void ampkeep_download_status(char *id, size_t id_size, int *percent, bool *running);
+
 // Copies the latest start or completion failure into `out`; false means the
 // last keep succeeded or there is no saved failure.
 bool ampkeep_last_error(char *out, size_t out_size);
