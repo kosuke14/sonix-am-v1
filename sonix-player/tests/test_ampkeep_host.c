@@ -52,6 +52,36 @@ int main(void) {
 	track.duration_ms = 235918;
 
 	assert(ampkeep_keep(&track, false));
+	// The progress ring's source: while the track lands, the status reports
+	// this song's id and moves through 0..100, then clears with the worker.
+	// keep() flips `running` before the thread has published the identity,
+	// so poll until the worker is actually seen mid-flight.
+	bool saw_progress = false;
+	for (int poll = 0; poll < 300; poll++) {
+		char dl_id[128] = "";
+		int dl_pct = 0;
+		bool dl_running = false;
+		ampkeep_download_status(dl_id, sizeof(dl_id), &dl_pct, &dl_running);
+		if (dl_running && dl_id[0]) {
+			saw_progress = true;
+			assert(strcmp(dl_id, track.play_id[0] ? track.play_id : track.id) == 0);
+			assert(dl_pct >= 0 && dl_pct <= 100);
+		}
+		if (!ampkeep_busy()) {
+			break;
+		}
+		sleep(1);
+	}
+	assert(saw_progress);
+	{
+		char dl_id[128] = "x";
+		int dl_pct = -1;
+		bool dl_running = true;
+		ampkeep_download_status(dl_id, sizeof(dl_id), &dl_pct, &dl_running);
+		assert(!dl_running);
+		assert(dl_id[0] == '\0');
+		assert(dl_pct == 0);
+	}
 	while (ampkeep_busy()) {
 		sleep(1);
 	}
