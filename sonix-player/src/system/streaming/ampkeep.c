@@ -50,6 +50,8 @@ static char last_error_text[192];
 static char download_song_id[128];
 static int download_percent;
 
+static bool destination_path(const ampapi_song_t *song, char *out, size_t size);
+
 static void remember_error(const char *message) {
 	pthread_mutex_lock(&lock);
 	snprintf(last_error_text, sizeof(last_error_text), "%s", message ? message : "");
@@ -91,6 +93,56 @@ void ampkeep_download_status(char *id, size_t id_size, int *percent, bool *activ
 		*active = mid;
 	}
 	pthread_mutex_unlock(&lock);
+}
+
+bool ampkeep_song_downloaded(const ampapi_song_t *song) {
+	if (!song) {
+		return false;
+	}
+	char path[768];
+	if (!destination_path(song, path, sizeof(path))) {
+		return false;
+	}
+	struct stat st;
+	return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool ampkeep_song_remove(const ampapi_song_t *song, char *removed_path,
+						 size_t removed_path_size) {
+	if (removed_path && removed_path_size) {
+		removed_path[0] = '\0';
+	}
+	if (!song) {
+		return false;
+	}
+	char path[768];
+	if (!destination_path(song, path, sizeof(path))) {
+		return false;
+	}
+	bool removed = false;
+	if (unlink(path) == 0) {
+		removed = true;
+		if (removed_path && removed_path_size) {
+			snprintf(removed_path, removed_path_size, "%s", path);
+		}
+	}
+	char sidecar[800];
+	snprintf(sidecar, sizeof(sidecar), "%.700s.tags", path);
+	if (unlink(sidecar) == 0) {
+		removed = true;
+	}
+	char stem[700];
+	snprintf(stem, sizeof(stem), "%.650s", path);
+	char *dot = strrchr(stem, '.');
+	if (dot) {
+		*dot = '\0';
+	}
+	char cover[760];
+	snprintf(cover, sizeof(cover), "%.700s.jpg", stem);
+	if (unlink(cover) == 0) {
+		removed = true;
+	}
+	return removed;
 }
 
 bool ampkeep_last_error(char *out, size_t out_size) {

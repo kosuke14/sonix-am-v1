@@ -114,6 +114,32 @@ static const char *LIBRARY_ARTIST_ALBUMS_JSON =
 	"{\"id\":\"lAlb1\",\"type\":\"library-albums\",\"attributes\":{"
 	"\"name\":\"Owned Album\",\"artistName\":\"Owned Artist\"}}]}";
 
+static const char *LIBRARY_DUP_ALBUMS_JSON =
+	"{\"data\":["
+	"{\"id\":\"l.a\",\"type\":\"library-albums\",\"attributes\":{"
+	"\"name\":\"Kyougen\",\"artistName\":\"Ado\",\"dateAdded\":\"2025-09-25T15:58:30Z\","
+	"\"trackCount\":1},\"relationships\":{\"catalog\":{\"data\":[{\"id\":\"1603820296\","
+	"\"type\":\"albums\",\"attributes\":{\"name\":\"狂言\",\"artistName\":\"Ado\","
+	"\"trackCount\":13}}]}}},"
+	"{\"id\":\"l.b\",\"type\":\"library-albums\",\"attributes\":{"
+	"\"name\":\"狂言\",\"artistName\":\"Ado\",\"dateAdded\":\"2025-09-25T15:58:30Z\","
+	"\"trackCount\":13},\"relationships\":{\"catalog\":{\"data\":[{\"id\":\"1603820296\","
+	"\"type\":\"albums\",\"attributes\":{\"name\":\"狂言\",\"artistName\":\"Ado\","
+	"\"trackCount\":13}}]}}}]}";
+
+static const char *LIBRARY_RECENT_JSON =
+	"{\"data\":["
+	"{\"id\":\"l.r1\",\"type\":\"library-albums\",\"attributes\":{"
+	"\"name\":\"Newest Album\",\"artistName\":\"New Artist\",\"trackCount\":7,"
+	"\"dateAdded\":\"2026-12-22T16:08:24Z\"},\"relationships\":{\"catalog\":{\"data\":["
+	"{\"id\":\"1900000001\",\"type\":\"albums\",\"attributes\":{\"name\":\"Newest Album\","
+	"\"artistName\":\"New Artist\",\"trackCount\":7}}]}}},"
+	"{\"id\":\"l.r2\",\"type\":\"library-albums\",\"attributes\":{"
+	"\"name\":\"Older Album\",\"artistName\":\"Old Artist\",\"trackCount\":3,"
+	"\"dateAdded\":\"2025-04-03T15:15:01Z\"},\"relationships\":{\"catalog\":{\"data\":["
+	"{\"id\":\"1900000002\",\"type\":\"albums\",\"attributes\":{\"name\":\"Older Album\","
+	"\"artistName\":\"Old Artist\",\"trackCount\":3}}]}}}]}";
+
 static const char *LYRICS_JSON =
 	"{\"data\":[{\"id\":\"144001611\",\"type\":\"lyrics\",\"attributes\":{"
 	"\"ttml\":\"<?xml version=\\\"1.0\\\"?><tt><body><div>"
@@ -341,14 +367,23 @@ static void *http_serve(void *arg) {
 			body = LYRICS_JSON;
 		} else if (strstr(req, "/v1/catalog/us/artists/264736060/albums")) {
 			body = ARTIST_ALBUMS_JSON;
+		} else if (strstr(req, "/v1/me/library/albums/l404/tracks")) {
+			status = 404;
+			body = BAD_TEXT;
+		} else if (strstr(req, "/v1/me/library/albums/l404/catalog")) {
+			body = LIBRARY_ALBUM_CATALOG_JSON;
 		} else if (strstr(req, "/v1/me/library/albums/lABC/tracks")) {
 			body = LIBRARY_ALBUM_TRACKS_JSON;
 		} else if (strstr(req, "/v1/me/library/albums/lABC/catalog")) {
 			body = LIBRARY_ALBUM_CATALOG_JSON;
 		} else if (strstr(req, "/v1/me/library/artists/r.lib1/catalog")) {
 			body = LIBRARY_ARTIST_CATALOG_JSON;
+		} else if (strstr(req, "/v1/me/library/artists/lDUP/albums")) {
+			body = LIBRARY_DUP_ALBUMS_JSON;
 		} else if (strstr(req, "/v1/me/library/artists/lART/albums")) {
 			body = LIBRARY_ARTIST_ALBUMS_JSON;
+		} else if (strstr(req, "/v1/me/library/albums?") && strstr(req, "sort=-dateAdded")) {
+			body = LIBRARY_RECENT_JSON;
 		}
 		if (body) {
 			respond(fd, status, body);
@@ -813,6 +848,48 @@ int main(void) {
 	if (items[0].id[0]) {
 		CHECK(strcmp(items[0].play_id, "555555") == 0);
 	}
+
+	// --- library drill-down fallback, dedupe, recent shelf and batch add ----
+	memset(items, 0, sizeof(items));
+	count = ampapi_collection(dev, user, NULL, true, AMPAPI_COLLECTION_ALBUM, "l404", items, 8,
+							  error, sizeof(error));
+	CHECK(count == 2);
+	CHECK(error[0] == '\0');
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/jp/albums/1648875799/tracks") != NULL);
+
+	memset(items, 0, sizeof(items));
+	count = ampapi_collection(dev, user, NULL, true, AMPAPI_COLLECTION_ARTIST, "lDUP", items, 8,
+							  error, sizeof(error));
+	CHECK(count == 1);
+	if (count == 1) {
+		CHECK(strcmp(items[0].id, "l.b") == 0);
+		CHECK(strcmp(items[0].play_id, "1603820296") == 0);
+		CHECK(strcmp(items[0].title, "狂言") == 0);
+		CHECK(items[0].track_count == 13);
+		CHECK(items[0].added_key == 20250925155830ULL);
+	}
+
+	memset(items, 0, sizeof(items));
+	count = ampapi_library_albums_recent(dev, user, items, 8, error, sizeof(error));
+	CHECK(count == 2);
+	if (count == 2) {
+		CHECK(strcmp(items[0].title, "Newest Album") == 0);
+		CHECK(strcmp(items[0].play_id, "1900000001") == 0);
+		CHECK(items[0].added_key == 20261222160824ULL);
+		CHECK(items[1].track_count == 3);
+	}
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/me/library/albums?") != NULL);
+	CHECK(strstr(path, "sort=-dateAdded") != NULL);
+	CHECK(strstr(path, "include=catalog") != NULL);
+
+	const char *batch_ids[] = {"144001611", "1554086499"};
+	CHECK(ampapi_library_add_many(dev, user, "songs", batch_ids, 2, error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "POST /v1/me/library?ids%5Bsongs%5D=144001611,1554086499") != NULL);
+	CHECK(strstr(req, "representation=ids") != NULL);
+	CHECK(strstr(req, "Accept-Language:") != NULL);
 
 	shutdown(lfd, SHUT_RDWR);
 	close(lfd);

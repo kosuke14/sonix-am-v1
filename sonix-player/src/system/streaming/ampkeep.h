@@ -49,6 +49,14 @@ bool ampkeep_album_busy(void);
 // is being downloaded `active` is false and `id` is emptied.
 void ampkeep_download_status(char *id, size_t id_size, int *percent, bool *active);
 
+// The finished download on the card, for the row's local mark and the
+// Remove/Re-download actions. The path is the same <artist>/<album>/<title>
+// the worker writes; remove deletes the .m4a and its .tags/.jpg sidecars and
+// leaves the removed .m4a path (when non-NULL) for the library index update.
+bool ampkeep_song_downloaded(const ampapi_song_t *song);
+bool ampkeep_song_remove(const ampapi_song_t *song, char *removed_path,
+						 size_t removed_path_size);
+
 // Copies the latest start or completion failure into `out`; false means the
 // last keep succeeded or there is no saved failure.
 bool ampkeep_last_error(char *out, size_t out_size);

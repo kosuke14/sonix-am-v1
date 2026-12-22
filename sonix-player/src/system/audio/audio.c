@@ -2737,6 +2737,72 @@ static snd_pcm_sframes_t pcm_write_bluetooth(snd_pcm_t *pcm, const void *buf, sn
 	return (snd_pcm_sframes_t)done;
 }
 
+// Keeps a bluealsa PCM fed with silence while the playback thread is waiting
+// for data (a streaming rebuffer, a seek into a part not downloaded yet).
+//
+// A2DP is driven by the samples written to the PCM: when the decoder has
+// nothing for a moment the bluealsa queue runs empty, bluez releases the
+// transport, and reacquiring it takes seconds -- the music comes back long
+// after the data did. Writing silence at the music's own pace keeps the
+// transport running through the gap; the listener hears a short silence
+// instead of a multi-second dropout.
+static void bt_keepalive(snd_pcm_t *pcm, int channels, int rate, int bits, int ms) {
+	if (!pcm || !pcm_is_bluetooth(pcm) || channels < 1 || channels > 2 || rate <= 0 ||
+		bits <= 0 || ms <= 0) {
+		return;
+	}
+	int frame_bytes = channels * (bits / 8);
+	if (frame_bytes <= 0) {
+		return;
+	}
+	enum { BT_KEEPALIVE_FRAMES = 1024 };
+	static uint8_t silence[BT_KEEPALIVE_FRAMES * 2 * 4];
+	snd_pcm_uframes_t want = (snd_pcm_uframes_t)((long)rate * ms / 1000);
+	if (want < 1) {
+		want = 1;
+	}
+	snd_pcm_uframes_t done = 0;
+	while (done < want) {
+		snd_pcm_uframes_t chunk = want - done;
+		if (chunk > BT_KEEPALIVE_FRAMES) {
+			chunk = BT_KEEPALIVE_FRAMES;
+		}
+		snd_pcm_sframes_t n = pcm_write_bluetooth(pcm, silence, chunk, frame_bytes);
+		if (n <= 0) {
+			break;
+		}
+		done += (snd_pcm_uframes_t)n;
+		if (playback_reader_should_abort()) {
+			break;
+		}
+	}
+}
+
+// One wait-loop tick: on Bluetooth the silence write paces the wait (it
+// blocks on room in the PCM once the queue is full); on every other output
+// this is the usual sleep.
+static void playback_wait_tick(snd_pcm_t *pcm, int channels, int rate, int bits, int ms) {
+	if (pcm && pcm_is_bluetooth(pcm)) {
+		bt_keepalive(pcm, channels, rate, bits, ms);
+	} else {
+		usleep((useconds_t)ms * 1000);
+	}
+}
+
+typedef struct {
+	snd_pcm_t *pcm;
+	int channels;
+	int rate;
+	int bits;
+} playback_wait_tick_ctx_t;
+
+static void playback_wait_tick_cb(void *user) {
+	playback_wait_tick_ctx_t *ctx = user;
+	if (ctx) {
+		playback_wait_tick(ctx->pcm, ctx->channels, ctx->rate, ctx->bits, 100);
+	}
+}
+
 static audio_pcm_tap_cb_t pcm_tap_cb = NULL;
 
 void audio_set_pcm_tap_cb(audio_pcm_tap_cb_t cb) {
@@ -2963,7 +3029,8 @@ static double growing_headroom_secs(decoder_t *dec, int sample_rate, uint64_t at
 	return (double)(reachable - at_frame) / (double)sample_rate;
 }
 
-static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_frame) {
+static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_frame,
+								snd_pcm_t *pcm, int channels, int out_rate, int out_bits) {
 	double low = rebuffer_low_secs(dec);
 	double high = rebuffer_high_secs(dec);
 	double head = growing_headroom_secs(dec, sample_rate, at_frame);
@@ -3002,7 +3069,7 @@ static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_fra
 			decoder_amp_note_wait(dec, head, high);
 		}
 
-		usleep(100 * 1000);
+		playback_wait_tick(pcm, channels, out_rate, out_bits, 100);
 		waited_ms += 100;
 	}
 
@@ -3021,7 +3088,8 @@ static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_fra
 // download has got to, computes the file's rate (total bytes over total
 // duration, both known), and does not resume before REBUFFER_HIGH_SECS
 // seconds of file are in hand beyond that point.
-static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t at_frame) {
+static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t at_frame,
+									  snd_pcm_t *pcm, int channels, int out_rate, int out_bits) {
 	if (decoder_is_amp_file(dec)) {
 		// Paced local stream: wait for real bytes ahead of the decoder's
 		// read position, not for an extra 8 seconds beyond the whole file.
@@ -3051,7 +3119,7 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 				return;
 			}
 			decoder_amp_note_wait(dec, head, high);
-			usleep(100 * 1000);
+			playback_wait_tick(pcm, channels, out_rate, out_bits, 100);
 			waited_ms += 100;
 		}
 		fprintf(stderr, "audio[%ld]: a minute at the edge and it is not growing: carrying on anyway\n", log_ms());
@@ -3108,7 +3176,7 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 			return;
 		}
 
-		usleep(100 * 1000);
+		playback_wait_tick(pcm, channels, out_rate, out_bits, 100);
 		waited_ms += 100;
 	}
 	fprintf(stderr, "audio[%ld]: a minute at the edge and it is not growing: carrying on anyway\n", log_ms());
@@ -4636,8 +4704,13 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				(target_frame > reachable && (reachable > 0 || amp_file) && decoder_is_growing(dec))) {
 				fprintf(stderr, "audio[%ld]: the requested point has not downloaded yet: waiting for it\n", log_ms());
 				// Silence while waiting, when there is a stream to silence: a
-				// seek can arrive with the device handed back.
-				if (pcm_handle) {
+				// seek can arrive with the device handed back. A bluealsa PCM
+				// is never dropped here: dropping it releases the A2DP
+				// transport, which then takes seconds to come back. It is kept
+				// fed with silence instead, so the seek resumes on the live
+				// link once the missing part of the download arrives.
+				bool bluetooth_wait = pcm_handle && pcm_is_bluetooth(pcm_handle);
+				if (pcm_handle && !bluetooth_wait) {
 					alsa_track_mute(); // silence before the stream is dropped to wait
 					snd_pcm_drop(pcm_handle);
 					dropped_while_waiting = true;
@@ -4667,7 +4740,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						fprintf(stderr, "audio[%ld]: the requested point has downloaded, resuming from there\n", log_ms());
 						break;
 					}
-					usleep(100 * 1000);
+					playback_wait_tick(pcm_handle, channels, out_rate, out_bits, 100);
 				}
 				reachable = decoder_seekable_limit(dec);
 			}
@@ -4909,14 +4982,21 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		//
 		// A streaming app instead stops, refills, and resumes. So does this.
 		if (decoder_is_growing(dec)) {
-			rebuffer_if_starved(dec, sample_rate, bytes_played / (uint64_t)frame_bytes);
+			rebuffer_if_starved(dec, sample_rate, bytes_played / (uint64_t)frame_bytes,
+								pcm_handle, channels, out_rate, out_bits);
 		}
 
 		// A RAM stream is replenished only by its producer. Rebuffer before
 		// entering a codec, so pause/stop can interrupt without faking codec EOF.
 		// Failed/canceled sources still reach the zero-read branch below: never
 		// spin at RT priority on a source which has no more bytes coming.
-		if (!decoder_wait_buffered(dec, playback_reader_should_abort) && playback_reader_should_abort()) {
+		playback_wait_tick_ctx_t wait_ctx = {pcm_handle, channels, out_rate, out_bits};
+		if (!decoder_wait_buffered_tick(dec, playback_reader_should_abort,
+										pcm_handle && pcm_is_bluetooth(pcm_handle)
+											? playback_wait_tick_cb
+											: NULL,
+										&wait_ctx) &&
+			playback_reader_should_abort()) {
 			continue;
 		}
 
@@ -5033,7 +5113,8 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// the gap starts after the last good sample.)
 		uint64_t read_count = decim_factor > 1 ? input_frames : frames_read;
 		if (decoder_is_growing(dec) && (read_count < chunk_frames || decoder_take_starved(dec))) {
-			rebuffer_after_short_read(dec, sample_rate, (uint64_t)(bytes_played / frame_bytes));
+			rebuffer_after_short_read(dec, sample_rate, (uint64_t)(bytes_played / frame_bytes),
+									  pcm_handle, channels, out_rate, out_bits);
 			if (frames_read == 0) {
 				// Nothing at all came out: retry after refilling. Falling
 				// through would declare "track finished" for a track merely

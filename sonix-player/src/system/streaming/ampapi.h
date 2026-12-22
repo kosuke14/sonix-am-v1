@@ -18,6 +18,8 @@ typedef struct {
 	char artwork[512]; // a JPEG/PNG URL template; {w}x{h} in the middle
 	char preview[512]; // a DRM-free preview m4a; the token-free catalog only, empty elsewhere
 	int duration_ms;
+	unsigned long long added_key; // library dateAdded as YYYYMMDDHHMMSS (0 when absent)
+	int track_count;              // attributes.trackCount when Apple supplies it
 } ampapi_song_t;
 
 // The four kinds MusicKit's search takes in types= and the library lists
@@ -92,6 +94,12 @@ int ampapi_library_kind_page(const char *dev_token, const char *music_user_token
 							 const char *kind, int offset, int max, bool *has_more,
 							 ampapi_song_t *out, char *error, size_t error_size);
 
+// The newest library albums first (sort=-dateAdded), carrying each album's
+// catalog counterpart (play_id) and dateAdded (added_key) so the Library page
+// can show its Recently Added shelf and sort it without another round trip.
+int ampapi_library_albums_recent(const char *dev_token, const char *music_user_token,
+								 ampapi_song_t *out, int max, char *error, size_t error_size);
+
 // The playback dispatch: one POST to the web playback API with the two
 // tokens the session mints. The answer carries the master playlist URL the
 // player walks and the key server the FairPlay client posts its SPC to.
@@ -132,6 +140,12 @@ int ampapi_collection_page(const char *dev_token, const char *music_user_token,
 // error (with `error` carrying the status or failure tag).
 int ampapi_library_add(const char *dev_token, const char *music_user_token,
 					   const char *kind, const char *id, char *error, size_t error_size);
+// The same add with every catalog id in one request (Apple accepts a
+// comma-separated list): a whole album's tracks land together instead of a
+// sequence of separate POSTs that can be interrupted or throttled part-way.
+int ampapi_library_add_many(const char *dev_token, const char *music_user_token,
+							const char *kind, const char *const *ids, int count, char *error,
+							size_t error_size);
 int ampapi_library_remove(const char *dev_token, const char *music_user_token,
 						  const char *kind, const char *library_id, char *error,
 						  size_t error_size);

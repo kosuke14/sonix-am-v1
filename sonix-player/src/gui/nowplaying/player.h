@@ -31,6 +31,12 @@ void player_lyrics_reload(const char *path);
 // Dismiss the lyrics overlay, if open; true when the back press was consumed.
 bool player_lyrics_back(void);
 
+// Tell the now-playing heart that catalog ids (a track, or every track of an
+// album/playlist added to the account's library) are now in the library. Safe
+// to call from a worker: the cache and heart repaint happen on the GUI thread.
+void player_amp_library_added(const char *track_id, const char *album_id,
+							  const char *album_title);
+
 // The "4/12" under the progress bar: the place in the queue as the screen shows
 // it (the deal's order under shuffle) and the length. False, with both zero,
 // where the screen shows nothing -- one track, a book, DLNA, a stream.

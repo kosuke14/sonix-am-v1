@@ -22,6 +22,37 @@
 
 static char api_base[160] = "https://amp-api.music.apple.com";
 
+// The interface language, as Apple's `l` parameter and Accept-Language header
+// spell it. Localizing library reads and writes keeps metadata in the user's
+// language and makes newly added library items show the same names on the
+// user's other devices.
+static const char *ampapi_language(void) {
+	const char *lang = lang_current();
+	if (!lang || !lang[0] || strcmp(lang, "English") == 0) return "en-US";
+	if (strcmp(lang, "Japanese") == 0) return "ja";
+	if (strcmp(lang, "Deutsch") == 0) return "de";
+	if (strcmp(lang, "Español") == 0) return "es";
+	if (strcmp(lang, "Français") == 0) return "fr";
+	if (strcmp(lang, "Italiano") == 0) return "it";
+	if (strcmp(lang, "Korean") == 0) return "ko";
+	if (strcmp(lang, "Nederlands") == 0) return "nl";
+	if (strcmp(lang, "Polski") == 0) return "pl";
+	if (strcmp(lang, "Português BR") == 0) return "pt-BR";
+	if (strcmp(lang, "Russian") == 0) return "ru";
+	if (strcmp(lang, "Ukrainian") == 0) return "uk";
+	return "en-US";
+}
+
+static unsigned long long parse_added_key(const char *s) {
+	int y = 0, m = 0, d = 0, h = 0, mi = 0, se = 0;
+	if (!s || sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d", &y, &m, &d, &h, &mi, &se) != 6) {
+		return 0;
+	}
+	return (((((unsigned long long)y * 100 + (unsigned long long)m) * 100 +
+			  (unsigned long long)d) * 100 + (unsigned long long)h) * 100 +
+			(unsigned long long)mi) * 100 + (unsigned long long)se;
+}
+
 void ampapi_set_api(const char *base) {
 	snprintf(api_base, sizeof(api_base), "%s", base && base[0] ? base : api_base);
 }
@@ -196,6 +227,11 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	}
 	json_obj_str(doc, attrs, "albumName", out->album, sizeof(out->album));
 	out->duration_ms = (int)json_obj_long(doc, attrs, "durationInMillis", 0);
+	out->track_count = (int)json_obj_long(doc, attrs, "trackCount", 0);
+	char added[32] = "";
+	if (json_obj_str(doc, attrs, "dateAdded", added, sizeof(added))) {
+		out->added_key = parse_added_key(added);
+	}
 	int art = json_get(doc, attrs, "artwork");
 	if (art >= 0) {
 		json_obj_str(doc, art, "url", out->artwork, sizeof(out->artwork));
@@ -223,6 +259,64 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	if (!out->album_id[0]) {
 		json_obj_str(doc, obj, "collectionId", out->album_id, sizeof(out->album_id));
 	}
+	// A library album/artist/playlist asked for with include=catalog carries
+	// its catalog counterpart here. The id lets a library row fall back to the
+	// catalog when Apple's library child endpoint has no related resources,
+	// and the catalog's localized name/artist keep duplicate English/Japanese
+	// entries aligned with the interface language.
+	if (rels >= 0) {
+		int cat = json_get(doc, rels, "catalog");
+		int cat_data = cat >= 0 ? json_get(doc, cat, "data") : -1;
+		int cfirst = cat_data >= 0 ? json_at(doc, cat_data, 0) : -1;
+		if (cfirst >= 0) {
+			char cid[64] = "";
+			if (!out->play_id[0] && json_obj_str(doc, cfirst, "id", cid, sizeof(cid)) &&
+				digits_only(cid)) {
+				snprintf(out->play_id, sizeof(out->play_id), "%s", cid);
+			}
+			int cattrs = json_get(doc, cfirst, "attributes");
+			if (cattrs >= 0) {
+				char cname[256] = "", cartist[256] = "";
+				if (json_obj_str(doc, cattrs, "name", cname, sizeof(cname)) && cname[0]) {
+					snprintf(out->title, sizeof(out->title), "%s", cname);
+				}
+				if (json_obj_str(doc, cattrs, "artistName", cartist, sizeof(cartist)) &&
+					cartist[0]) {
+					snprintf(out->artist, sizeof(out->artist), "%s", cartist);
+				}
+				if (!out->track_count) {
+					out->track_count = (int)json_obj_long(doc, cattrs, "trackCount", 0);
+				}
+			}
+		}
+	}
+}
+
+// Collapse library rows that describe the same catalog resource (the same
+// album/artist stored once with English and once with Japanese metadata).
+// When two copies differ, the one with the larger track count wins -- the
+// full album rather than the one-track shell.
+static int dedupe_songs_by_catalog(ampapi_song_t *out, int count) {
+	int w = 0;
+	for (int i = 0; i < count; i++) {
+		int dup = -1;
+		if (out[i].play_id[0]) {
+			for (int j = 0; j < w; j++) {
+				if (out[j].play_id[0] && strcmp(out[j].play_id, out[i].play_id) == 0) {
+					dup = j;
+					break;
+				}
+			}
+		}
+		if (dup >= 0) {
+			if (out[i].track_count > out[dup].track_count) {
+				out[dup] = out[i];
+			}
+			continue;
+		}
+		out[w++] = out[i];
+	}
+	return w;
 }
 
 static void auth_headers(const char *dev_token, const char *music_user_token, char *out,
@@ -230,8 +324,9 @@ static void auth_headers(const char *dev_token, const char *music_user_token, ch
 	snprintf(out, size, "Authorization: Bearer %s\r\n"
 						"Cookie: media-user-token=%s\r\n"
 						"Origin: https://music.apple.com\r\n"
-						"Referer: https://music.apple.com/\r\n",
-			 dev_token, music_user_token);
+						"Referer: https://music.apple.com/\r\n"
+						"Accept-Language: %s\r\n",
+			 dev_token, music_user_token, ampapi_language());
 }
 
 // The four kinds MusicKit's search takes in types= and the library lists.
@@ -340,13 +435,14 @@ int ampapi_search_kind_page(const char *dev_token, const char *music_user_token,
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
 	char url[900];
+	const char *lang = ampapi_language();
 	if (offset > 0) {
 		snprintf(url, sizeof(url),
-				 "%s/v1/catalog/%s/search?term=%s&types=%.20s&limit=%d&offset=%d", api_base,
-				 store, term_enc, kind, max > 50 ? 50 : max, offset);
+				 "%s/v1/catalog/%s/search?term=%s&types=%.20s&limit=%d&offset=%d&l=%s",
+				 api_base, store, term_enc, kind, max > 50 ? 50 : max, offset, lang);
 	} else {
-		snprintf(url, sizeof(url), "%s/v1/catalog/%s/search?term=%s&types=%.20s&limit=%d",
-				 api_base, store, term_enc, kind, max > 50 ? 50 : max);
+		snprintf(url, sizeof(url), "%s/v1/catalog/%s/search?term=%s&types=%.20s&limit=%d&l=%s",
+				 api_base, store, term_enc, kind, max > 50 ? 50 : max, lang);
 	}
 	char path[64], next_path[80];
 	snprintf(path, sizeof(path), "results.%.20s.data", kind);
@@ -387,17 +483,50 @@ int ampapi_library_kind_page(const char *dev_token, const char *music_user_token
 	// which is what lets a library album/artist drill down to playable songs.
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
-	char url[640];
+	char url[768];
 	int limit = max > 100 ? 100 : max;
-	const char *extra = strcmp(kind, AMPAPI_SONGS) == 0 ? "&include=albums" : "";
+	const char *extra = strcmp(kind, AMPAPI_SONGS) == 0		  ? "&include=albums"
+						: strcmp(kind, AMPAPI_PLAYLISTS) == 0 ? ""
+															: "&include=catalog";
+	const char *lang = ampapi_language();
 	if (offset > 0) {
-		snprintf(url, sizeof(url), "%s/v1/me/library/%.20s?limit=%d&offset=%d%s", api_base,
-				 kind, limit, offset, extra);
+		snprintf(url, sizeof(url),
+				 "%s/v1/me/library/%.20s?limit=%d&offset=%d%s&l=%s", api_base, kind, limit,
+				 offset, extra, lang);
 	} else {
-		snprintf(url, sizeof(url), "%s/v1/me/library/%.20s?limit=%d%s", api_base, kind, limit,
-				 extra);
+		snprintf(url, sizeof(url), "%s/v1/me/library/%.20s?limit=%d%s&l=%s", api_base, kind,
+				 limit, extra, lang);
 	}
-	return fetch_items_ex(url, headers, "data", "next", has_more, out, max, error, error_size);
+	int rc = fetch_items_ex(url, headers, "data", "next", has_more, out, max, error,
+							error_size);
+	if (rc > 0 && strcmp(kind, AMPAPI_PLAYLISTS) != 0) {
+		rc = dedupe_songs_by_catalog(out, rc);
+	}
+	return rc;
+}
+
+int ampapi_library_albums_recent(const char *dev_token, const char *music_user_token,
+								 ampapi_song_t *out, int max, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max <= 0) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[768];
+	int limit = max > 100 ? 100 : max;
+	snprintf(url, sizeof(url),
+			 "%s/v1/me/library/albums?limit=%d&sort=-dateAdded&include=catalog&l=%s", api_base,
+			 limit, ampapi_language());
+	int rc = fetch_items_ex(url, headers, "data", "next", NULL, out, max, error, error_size);
+	if (rc > 0) {
+		rc = dedupe_songs_by_catalog(out, rc);
+	}
+	return rc;
 }
 
 int ampapi_library_kind(const char *dev_token, const char *music_user_token,
@@ -432,29 +561,62 @@ int ampapi_collection_page(const char *dev_token, const char *music_user_token,
 	const char *leaf = what == AMPAPI_COLLECTION_ARTIST ? "albums" : "tracks";
 	int limit = max > 100 ? 100 : max;
 	char url[768];
+	const char *lang = ampapi_language();
 	if (library) {
+		const char *include = what == AMPAPI_COLLECTION_ARTIST ? "&include=catalog" : "";
 		if (offset > 0) {
-			snprintf(url, sizeof(url), "%s/v1/me/library/%s/%s/%s?limit=%d&offset=%d", api_base,
-					 section[what], id, leaf, limit, offset);
+			snprintf(url, sizeof(url),
+					 "%s/v1/me/library/%s/%s/%s?limit=%d&offset=%d%s&l=%s", api_base,
+					 section[what], id, leaf, limit, offset, include, lang);
 		} else {
-			snprintf(url, sizeof(url), "%s/v1/me/library/%s/%s/%s?limit=%d", api_base,
-					 section[what], id, leaf, limit);
+			snprintf(url, sizeof(url), "%s/v1/me/library/%s/%s/%s?limit=%d%s&l=%s", api_base,
+					 section[what], id, leaf, limit, include, lang);
 		}
 	} else {
 		char store[32];
 		resolve_storefront(dev_token, music_user_token, storefront, store, sizeof(store), error,
 						   error_size);
 		if (offset > 0) {
-			snprintf(url, sizeof(url), "%s/v1/catalog/%s/%s/%s/%s?limit=%d&offset=%d", api_base,
-					 store, section[what], id, leaf, limit, offset);
+			snprintf(url, sizeof(url),
+					 "%s/v1/catalog/%s/%s/%s/%s?limit=%d&offset=%d&l=%s", api_base, store,
+					 section[what], id, leaf, limit, offset, lang);
 		} else {
-			snprintf(url, sizeof(url), "%s/v1/catalog/%s/%s/%s/%s?limit=%d", api_base, store,
-					 section[what], id, leaf, limit);
+			snprintf(url, sizeof(url), "%s/v1/catalog/%s/%s/%s/%s?limit=%d&l=%s", api_base,
+					 store, section[what], id, leaf, limit, lang);
 		}
 	}
 	int rc = fetch_items_ex(url, headers, "data", "next", has_more, out, max, error,
 							error_size);
-	if (rc == -2 && what == AMPAPI_COLLECTION_ARTIST && error && error_size &&
+	if (rc > 0 && library && (what == AMPAPI_COLLECTION_ALBUM || what == AMPAPI_COLLECTION_ARTIST)) {
+		rc = dedupe_songs_by_catalog(out, rc);
+	}
+	if (rc == -2 && library && (what == AMPAPI_COLLECTION_ALBUM || what == AMPAPI_COLLECTION_ARTIST) &&
+		error && error_size && strcmp(error, "ampapi_http_404") == 0) {
+		// Some library artist album rows and library albums answer 404 "No
+		// related resources" for their library child endpoint even though the
+		// catalog resource exists. Resolve the catalog id and read the catalog
+		// track list instead of surfacing a 404 to the drill-down.
+		const char *kind = what == AMPAPI_COLLECTION_ALBUM ? "albums" : "artists";
+		char catalog_id[64] = "";
+		char cerr[192] = "";
+		if (ampapi_library_catalog_item(dev_token, music_user_token, kind, id, catalog_id,
+										sizeof(catalog_id), NULL, 0, cerr, sizeof(cerr)) == 0 &&
+			catalog_id[0]) {
+			char saved[192];
+			snprintf(saved, sizeof(saved), "%s", error ? error : "");
+			error[0] = '\0';
+			int crc = ampapi_collection_page(dev_token, music_user_token, storefront, false,
+											 what, catalog_id, offset, max, has_more, out,
+											 error, error_size);
+			if (crc >= 0) {
+				return crc;
+			}
+			if (error && error_size) {
+				snprintf(error, error_size, "%s", saved);
+			}
+		}
+	}
+	if (rc == -2 && !library && what == AMPAPI_COLLECTION_ARTIST && error && error_size &&
 		strcmp(error, "ampapi_http_404") == 0) {
 		// An artist with no albums in this storefront answers 404 "No related
 		// resources"; that is an empty artist page, not a failed request.
@@ -491,8 +653,8 @@ int ampapi_artist_top_songs(const char *dev_token, const char *music_user_token,
 	char url[768];
 	snprintf(url, sizeof(url),
 			 "%s/v1/catalog/%.20s/artists/%.100s/view/top-songs?limit=%d"
-			 "&include%%5Bsongs%%5D=albums&extend%%5Bsongs%%5D=extendedAssetUrls",
-			 api_base, store, artist_id, limit);
+			 "&include%%5Bsongs%%5D=albums&extend%%5Bsongs%%5D=extendedAssetUrls&l=%s",
+			 api_base, store, artist_id, limit, ampapi_language());
 	int rc = fetch_items_ex(url, headers, "data", "next", NULL, out, max, error, error_size);
 	if (rc == -2 && error && error_size && strcmp(error, "ampapi_http_404") == 0) {
 		// Artists without a top-songs view answer 404; the page falls back to
@@ -1167,7 +1329,8 @@ static bool ampapi_resolve_library_play_id(const char *dev_token, const char *mu
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
 	char url[512];
-	snprintf(url, sizeof(url), "%s/v1/me/library/songs/%.100s", api_base, library_id);
+	snprintf(url, sizeof(url), "%s/v1/me/library/songs/%.100s?l=%s", api_base, library_id,
+			 ampapi_language());
 	char *body = NULL;
 	size_t len = 0;
 	int status = 0;
@@ -1216,8 +1379,8 @@ static int library_search_for_catalog(const char *dev_token, const char *music_u
 	char term_enc[1600];
 	http_url_encode(term, term_enc, sizeof(term_enc));
 	char url[2200];
-	snprintf(url, sizeof(url),
-			 "%s/v1/me/library/search?term=%s&types=library-songs&limit=25", api_base, term_enc);
+	snprintf(url, sizeof(url), "%s/v1/me/library/search?term=%s&types=library-songs&limit=25&l=%s",
+			 api_base, term_enc, ampapi_language());
 	char *body = NULL;
 	size_t len = 0;
 	int status = 0;
@@ -1363,9 +1526,9 @@ int ampapi_library_catalog_item(const char *dev_token, const char *music_user_to
 	}
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
-	char url[768];
-	snprintf(url, sizeof(url), "%s/v1/me/library/%s/%.100s/catalog", api_base, section,
-			 library_id);
+	char url[800];
+	snprintf(url, sizeof(url), "%s/v1/me/library/%s/%.100s/catalog?l=%s", api_base, section,
+			 library_id, ampapi_language());
 	char *body = NULL;
 	size_t len = 0;
 	int status = 0;
@@ -1472,25 +1635,62 @@ static int mutation_status(const char *headers, const char *method, const char *
 	return 0;
 }
 
-int ampapi_library_add(const char *dev_token, const char *music_user_token,
-					   const char *kind, const char *id, char *error, size_t error_size) {
+int ampapi_library_add_many(const char *dev_token, const char *music_user_token,
+							const char *kind, const char *const *ids, int count, char *error,
+							size_t error_size) {
 	if (error && error_size) {
 		error[0] = '\0';
 	}
 	const char *typ = normalize_resource_kind(kind, NULL);
 	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !typ ||
-		!typ[0] || !id || !id[0] || !safe_id(id)) {
+		!typ[0] || !ids || count <= 0) {
 		snprintf(error, error_size, "ampapi_bad_args");
 		return -1;
 	}
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
-	char id_enc[160];
-	http_url_encode(id, id_enc, sizeof(id_enc));
-	char url[768];
-	snprintf(url, sizeof(url), "%s/v1/me/library?ids%%5B%s%%5D=%s&representation=ids", api_base,
-			 typ, id_enc);
+	char url[4096];
+	int at = snprintf(url, sizeof(url), "%s/v1/me/library?ids%%5B%s%%5D=", api_base, typ);
+	int added = 0;
+	for (int i = 0; i < count; i++) {
+		if (!ids[i] || !ids[i][0] || !safe_id(ids[i])) {
+			snprintf(error, error_size, "ampapi_bad_args");
+			return -1;
+		}
+		char enc[160];
+		http_url_encode(ids[i], enc, sizeof(enc));
+		int need = (int)strlen(enc) + (added > 0 ? 1 : 0);
+		if (at < 0 || at + need + 128 >= (int)sizeof(url)) {
+			break; // the caller splits larger batches; add what fits
+		}
+		if (added > 0) {
+			url[at++] = ',';
+		}
+		memcpy(url + at, enc, (size_t)(need - (added > 0 ? 1 : 0)));
+		at += (int)strlen(enc);
+		url[at] = '\0';
+		added++;
+	}
+	if (added == 0) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	snprintf(url + at, sizeof(url) - (size_t)at, "&representation=ids&l=%s", ampapi_language());
 	return mutation_status(headers, "POST", url, NULL, NULL, error, error_size);
+}
+
+int ampapi_library_add(const char *dev_token, const char *music_user_token,
+					   const char *kind, const char *id, char *error, size_t error_size) {
+	if (!id || !id[0]) {
+		if (error && error_size) {
+			error[0] = '\0';
+		}
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	const char *one[1] = {id};
+	return ampapi_library_add_many(dev_token, music_user_token, kind, one, 1, error,
+								   error_size);
 }
 
 int ampapi_library_remove(const char *dev_token, const char *music_user_token,
@@ -1507,8 +1707,9 @@ int ampapi_library_remove(const char *dev_token, const char *music_user_token,
 	}
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
-	char url[640];
-	snprintf(url, sizeof(url), "%s/v1/me/library/%s/%s", api_base, typ, library_id);
+	char url[720];
+	snprintf(url, sizeof(url), "%s/v1/me/library/%s/%s?l=%s", api_base, typ, library_id,
+			 ampapi_language());
 	return mutation_status(headers, "DELETE", url, NULL, NULL, error, error_size);
 }
 
@@ -1529,7 +1730,8 @@ int ampapi_favorite_set(const char *dev_token, const char *music_user_token,
 	char id_enc[160];
 	http_url_encode(id, id_enc, sizeof(id_enc));
 	char url[768];
-	snprintf(url, sizeof(url), "%s/v1/me/favorites?ids%%5B%s%%5D=%s", api_base, typ, id_enc);
+	snprintf(url, sizeof(url), "%s/v1/me/favorites?ids%%5B%s%%5D=%s&l=%s", api_base, typ, id_enc,
+			 ampapi_language());
 	return mutation_status(headers, on ? "POST" : "DELETE", url, NULL, NULL, error, error_size);
 }
 
@@ -1548,7 +1750,8 @@ int ampapi_rating_set(const char *dev_token, const char *music_user_token,
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
 	const char *section = song_id[0] == 'i' && song_id[1] == '.' ? "library-songs" : "songs";
 	char url[640];
-	snprintf(url, sizeof(url), "%s/v1/me/ratings/%s/%s", api_base, section, song_id);
+	snprintf(url, sizeof(url), "%s/v1/me/ratings/%s/%s?l=%s", api_base, section, song_id,
+			 ampapi_language());
 	char body[96];
 	const char *method = "DELETE";
 	const char *ctype = NULL;
@@ -1587,8 +1790,8 @@ int ampapi_song_credits(const char *dev_token, const char *music_user_token,
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
 	char url[640];
 	snprintf(url, sizeof(url),
-			 "%s/v1/catalog/%s/songs/%s?include=albums,artists,composers&extend=extendedAssetUrls",
-			 api_base, store, song_id);
+			 "%s/v1/catalog/%s/songs/%s?include=albums,artists,composers&extend=extendedAssetUrls&l=%s",
+			 api_base, store, song_id, ampapi_language());
 	char *body = NULL;
 	size_t len = 0;
 	int status = 0;

@@ -19,6 +19,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
+#include "src/system/library/library.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/ampapi.h"
@@ -41,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 lv_obj_t *amp_screen;
 static lv_obj_t *settings_screen, *edit_screen, *list_screen, *login_screen;
@@ -255,6 +257,7 @@ static lv_obj_t *list_rows_obj[AMP_PAGE_MAX];
 static lv_obj_t *list_rows_check[AMP_PAGE_MAX];
 static lv_obj_t *list_rows_menu[AMP_PAGE_MAX];
 static lv_obj_t *list_rows_ring[AMP_PAGE_MAX];
+static lv_obj_t *list_rows_dl[AMP_PAGE_MAX];
 static uint8_t list_sel[AMP_PAGE_MAX];
 static int list_sel_count;
 static bool list_selecting;
@@ -276,6 +279,24 @@ static bool station_refill_running;
 static unsigned station_refill_serial;
 static time_t station_refill_failed_at;
 static time_t station_refill_started_at;
+
+// The Library tab's "Recently Added" album shelf. Its own thread keeps it off
+// the main list job/worker mailbox, so switching tabs never cancels a list
+// fetch or blocks the three shelf tabs.
+#define AMP_LIB_ALBUMS_MAX 100
+static ampapi_song_t *lib_recent_albums;
+static int lib_recent_count;
+static bool lib_recent_loaded;
+static bool lib_recent_loading;
+static time_t lib_recent_loaded_at;
+static char lib_recent_error[192];
+static int lib_recent_sort; // 0 = added (newest first), 1 = ABC
+static unsigned lib_recent_generation;
+static void lib_recent_fetch(void);
+static void lib_recent_maybe_refresh(void);
+static void lib_recent_clear(void);
+static void library_recent_refresh_async(void *user);
+static void update_download_marks(void);
 
 static void station_playback_begin(bool station) {
 	if (station && list_source_id[0]) {
@@ -1534,6 +1555,7 @@ static void list_clear(list_view_t view) {
 		list_rows_check[i] = NULL;
 		list_rows_menu[i] = NULL;
 		list_rows_ring[i] = NULL;
+		list_rows_dl[i] = NULL;
 	}
 	art_forget_rows();
 	list_more_row = NULL;
@@ -1870,7 +1892,7 @@ static void row_long_pressed_cb(lv_event_t *e);
 static lv_obj_t *make_list_row(const char *title_txt, const char *sub_txt,
 							   const lv_image_dsc_t *icon_src, theme_semantic_t tone,
 							   const char *cover_url, bool with_chevron,
-							   bool with_ring, lv_event_cb_t click_cb,
+							   bool with_ring, bool downloaded, lv_event_cb_t click_cb,
 							   int index) {
 	bool compact = bp_is_tempotec_v1();
 	bool flat = compact && theme_uses_function_glyphs();
@@ -2018,6 +2040,24 @@ static lv_obj_t *make_list_row(const char *title_txt, const char *sub_txt,
 		list_rows_ring[index] = ring;
 	}
 
+	// The small grey local-download mark on a track that is already on the
+	// card. Hidden for every other row; the Remove/Re-download menu actions
+	// flip it without rebuilding the list.
+	if (with_ring && index >= 0 && index < AMP_PAGE_MAX) {
+		lv_obj_t *mark = lv_image_create(row);
+		int mark_sz = compact ? 15 : 18;
+		lv_obj_set_size(mark, mark_sz, mark_sz);
+		lv_image_set_src(mark, &icon_download);
+		lv_image_set_inner_align(mark, LV_IMAGE_ALIGN_CENTER);
+		lv_obj_set_style_image_recolor(mark, theme()->text_secondary, 0);
+		lv_obj_set_style_image_recolor_opa(mark, LV_OPA_COVER, 0);
+		lv_obj_set_style_image_opa(mark, LV_OPA_70, 0);
+		lv_obj_set_clickable(mark, false);
+		lv_obj_set_event_bubble(mark, true);
+		lv_obj_set_hidden(mark, !downloaded);
+		list_rows_dl[index] = mark;
+	}
+
 	// Per-item options live behind the row's own vertical ellipsis. Long press
 	// is reserved for multi-selection, matching the local library lists.
 	lv_obj_t *menu = lv_btn_create(row);
@@ -2142,24 +2182,82 @@ static void *amp_task_thread(void *arg) {
 	if (task->kind == AMP_TASK_ADD_LIBRARY) {
 		const char *kind = action_resource_kind(task->view);
 		bool failed = false;
-		for (int i = 0; i < task->count; i++) {
-			ampapi_song_t *song = &task->songs[i];
-			if (strcmp(kind, AMPAPI_SONGS) == 0 && song->id[0] == 'i' && song->id[1] == '.') {
-				continue; // already in the account's library
-			}
-			const char *id = strcmp(kind, AMPAPI_SONGS) == 0
-								 ? (song->play_id[0] ? song->play_id : song->id)
-								 : song->id;
-			if (!id[0] || (id[0] && id[1] == '.')) {
-				continue; // already a library resource
-			}
-			char e[192] = "";
-			if (ampapi_library_add(me.dev_token, me.music_user_token, kind, id, e, sizeof(e)) != 0) {
-				if (!failed) {
-					snprintf(error, sizeof(error), "%s", e[0] ? e : "amp_add_failed");
+		bool any_added = false;
+		if (strcmp(kind, AMPAPI_SONGS) == 0) {
+			const char *ids[AMP_PAGE_MAX];
+			int n = 0;
+			for (int i = 0; i < task->count && i < AMP_PAGE_MAX; i++) {
+				ampapi_song_t *song = &task->songs[i];
+				if (song->id[0] == 'i' && song->id[1] == '.') {
+					continue; // already in the account's library
 				}
-				failed = true;
+				const char *id = song->play_id[0] ? song->play_id : song->id;
+				if (!id[0] || (id[1] == '.')) {
+					continue; // already a library resource
+				}
+				bool dup = false;
+				for (int j = 0; j < n; j++) {
+					if (strcmp(ids[j], id) == 0) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup) {
+					ids[n++] = id;
+				}
 			}
+			for (int base = 0; base < n; base += 40) {
+				int chunk = n - base > 40 ? 40 : n - base;
+				char e[192] = "";
+				if (ampapi_library_add_many(me.dev_token, me.music_user_token, kind,
+											ids + base, chunk, e, sizeof(e)) == 0) {
+					for (int k = 0; k < chunk; k++) {
+						player_amp_library_added(ids[base + k], NULL, NULL);
+					}
+					any_added = true;
+				} else {
+					// One rejected id must not lose the rest of the batch.
+					for (int k = 0; k < chunk; k++) {
+						char ie[192] = "";
+						if (ampapi_library_add(me.dev_token, me.music_user_token, kind,
+											   ids[base + k], ie, sizeof(ie)) == 0) {
+							player_amp_library_added(ids[base + k], NULL, NULL);
+							any_added = true;
+						} else {
+							if (!failed) {
+								snprintf(error, sizeof(error), "%s",
+										 ie[0] ? ie : "amp_add_failed");
+							}
+							failed = true;
+						}
+					}
+				}
+			}
+		} else {
+			for (int i = 0; i < task->count; i++) {
+				ampapi_song_t *song = &task->songs[i];
+				const char *id = song->id;
+				if (!id[0] || id[1] == '.') {
+					continue; // already a library resource
+				}
+				char e[192] = "";
+				if (ampapi_library_add(me.dev_token, me.music_user_token, kind, id, e,
+									   sizeof(e)) != 0) {
+					if (!failed) {
+						snprintf(error, sizeof(error), "%s", e[0] ? e : "amp_add_failed");
+					}
+					failed = true;
+				} else {
+					any_added = true;
+					if (strcmp(kind, AMPAPI_ALBUMS) == 0) {
+						player_amp_library_added(NULL, id, song->title);
+					}
+				}
+			}
+		}
+		if (any_added) {
+			// Refresh the Library tab's Recently Added shelf; safe from this worker.
+			gui_post(library_recent_refresh_async, NULL);
 		}
 		amp_toast_post(!failed, failed ? error : "amp_added_to_library");
 	} else {
@@ -2316,6 +2414,145 @@ bool amppage_add_song_to_library(const ampapi_song_t *song) {
 	task->songs[0] = *song;
 	task->count = 1;
 	return amp_task_launch(task);
+}
+
+static void library_recent_refresh_async(void *user) {
+	(void)user;
+	lib_recent_loaded = false;
+	lib_recent_loaded_at = 0;
+	if (active_tab == AMP_TAB_LIBRARY && session_signed_in &&
+		lv_screen_active() == amp_screen) {
+		lib_recent_fetch();
+	}
+}
+
+void amppage_library_changed(void) {
+	gui_post(library_recent_refresh_async, NULL);
+}
+
+typedef struct {
+	ampapi_song_t *songs;
+	int count;
+	char error[192];
+	unsigned generation;
+} lib_recent_result_t;
+
+static void lib_recent_done_async(void *user) {
+	lib_recent_result_t *r = user;
+	if (!r) {
+		return;
+	}
+	if (r->generation != lib_recent_generation) {
+		free(r->songs);
+		free(r);
+		return;
+	}
+	lib_recent_loading = false;
+	if (r->count >= 0) {
+		free(lib_recent_albums);
+		lib_recent_albums = r->songs;
+		r->songs = NULL;
+		lib_recent_count = r->count;
+		lib_recent_loaded = true;
+		lib_recent_loaded_at = time(NULL);
+		lib_recent_error[0] = '\0';
+	} else {
+		snprintf(lib_recent_error, sizeof(lib_recent_error), "%s",
+				 r->error[0] ? r->error : "ampapi_failed");
+		lib_recent_loaded = lib_recent_albums != NULL;
+	}
+	if (active_tab == AMP_TAB_LIBRARY && lv_screen_active() == amp_screen) {
+		main_rebuild();
+	}
+	free(r->songs);
+	free(r);
+}
+
+static void *lib_recent_worker(void *arg) {
+	lib_recent_result_t *r = arg;
+	thread_be_low_priority("Apple Music library albums");
+	ampnative_me_t me;
+	memset(&me, 0, sizeof(me));
+	char error[192] = "";
+	if (!ampnative_me(&me, error, sizeof(error)) || !me.authenticated) {
+		r->count = -1;
+		snprintf(r->error, sizeof(r->error), "%s",
+				 error[0] && strcmp(error, "ampnative_no_session") != 0 ? error
+																		 : "amp_not_authenticated");
+	} else {
+		r->songs = calloc(AMP_LIB_ALBUMS_MAX, sizeof(*r->songs));
+		if (!r->songs) {
+			r->count = -1;
+			snprintf(r->error, sizeof(r->error), "amp_out_of_memory");
+		} else {
+			r->count = ampapi_library_albums_recent(me.dev_token, me.music_user_token, r->songs,
+													AMP_LIB_ALBUMS_MAX, r->error,
+													sizeof(r->error));
+			if (r->count < 0) {
+				free(r->songs);
+				r->songs = NULL;
+			}
+		}
+	}
+	memset(&me, 0, sizeof(me));
+	if (!gui_post(lib_recent_done_async, r)) {
+		free(r->songs);
+		free(r);
+	}
+	return NULL;
+}
+
+static void lib_recent_fetch(void) {
+	if (!ampnative_signed_in() || lib_recent_loading) {
+		return;
+	}
+	lib_recent_loading = true;
+	lib_recent_generation++;
+	lib_recent_result_t *r = calloc(1, sizeof(*r));
+	if (!r) {
+		lib_recent_loading = false;
+		return;
+	}
+	r->generation = lib_recent_generation;
+	pthread_t thread;
+	pthread_attr_t attr;
+	bool started = false;
+	if (pthread_attr_init(&attr) == 0) {
+		if (pthread_attr_setstacksize(&attr, 256 * 1024) == 0 &&
+			pthread_create(&thread, &attr, lib_recent_worker, r) == 0) {
+			pthread_detach(thread);
+			started = true;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	if (!started) {
+		lib_recent_loading = false;
+		snprintf(lib_recent_error, sizeof(lib_recent_error), "amp_out_of_memory");
+		free(r);
+	}
+}
+
+static void lib_recent_maybe_refresh(void) {
+	if (!ampnative_signed_in() || lib_recent_loading) {
+		return;
+	}
+	time_t now = time(NULL);
+	if (lib_recent_loaded && lib_recent_loaded_at &&
+		now - lib_recent_loaded_at < AMP_TAB_CACHE_SECS) {
+		return;
+	}
+	lib_recent_fetch();
+}
+
+static void lib_recent_clear(void) {
+	lib_recent_generation++;
+	lib_recent_loading = false;
+	free(lib_recent_albums);
+	lib_recent_albums = NULL;
+	lib_recent_count = 0;
+	lib_recent_loaded = false;
+	lib_recent_loaded_at = 0;
+	lib_recent_error[0] = '\0';
 }
 
 bool amppage_open_artist(const char *name) {
@@ -2598,6 +2835,91 @@ static int collect_indices(int *indices, int max, bool all_rows) {
 	return n;
 }
 
+static int action_indices(int *indices) {
+	int count = collect_indices(indices, AMP_PAGE_MAX, list_bulk_all);
+	if (count == 0 && !list_bulk_all && !list_selecting && menu_index >= 0 &&
+		menu_index < shown_count) {
+		indices[count++] = menu_index;
+	}
+	return count;
+}
+
+static bool indices_all_downloaded(const int *indices, int count) {
+	if (count <= 0) {
+		return false;
+	}
+	for (int i = 0; i < count; i++) {
+		int idx = indices[i];
+		if (idx < 0 || idx >= shown_count || !ampkeep_song_downloaded(&shown[idx])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void remove_downloads_for_indices(const int *indices, int count) {
+	for (int i = 0; i < count; i++) {
+		int idx = indices[i];
+		if (idx < 0 || idx >= shown_count) {
+			continue;
+		}
+		char removed[768] = "";
+		if (ampkeep_song_remove(&shown[idx], removed, sizeof(removed))) {
+			if (removed[0]) {
+				const char *gone[] = {removed};
+				library_remove_tracks(gone, 1);
+			}
+		}
+	}
+	update_download_marks();
+}
+
+static void row_remove_download_cb(void *user) {
+	(void)user;
+	if (!view_is_track_list(view_kind)) {
+		return;
+	}
+	int indices[AMP_PAGE_MAX];
+	int count = action_indices(indices);
+	if (count <= 0) {
+		return;
+	}
+	remove_downloads_for_indices(indices, count);
+	toast_success("amp_removed_local");
+}
+
+static void row_redownload_cb(void *user) {
+	(void)user;
+	if (!view_is_track_list(view_kind)) {
+		return;
+	}
+	if (!ampnative_signed_in()) {
+		toast_error("amp_not_authenticated");
+		return;
+	}
+	if (ampkeep_busy() || ampkeep_album_busy()) {
+		toast_error("stream_keep_busy");
+		return;
+	}
+	int indices[AMP_PAGE_MAX];
+	int count = action_indices(indices);
+	if (count <= 0) {
+		return;
+	}
+	remove_downloads_for_indices(indices, count);
+	if (count == 1) {
+		if (!ampkeep_keep(&shown[indices[0]], true)) {
+			char error[192] = "";
+			if (!ampkeep_last_error(error, sizeof(error)) || !error[0]) {
+				snprintf(error, sizeof(error), "amp_keep_failed");
+			}
+			toast_error(error);
+		}
+		return;
+	}
+	amp_task_start(AMP_TASK_DOWNLOAD, view_kind, view_is_account_library(), indices, count);
+}
+
 static void row_add_library_cb(void *user) {
 	(void)user;
 	int indices[AMP_PAGE_MAX];
@@ -2606,6 +2928,40 @@ static void row_add_library_cb(void *user) {
 		indices[count++] = menu_index;
 	}
 	if (view_is_account_library()) {
+		return;
+	}
+	// Adding every track of a catalog album is the album add: one request for
+	// the album resource (which brings its tracks and their localized names),
+	// rather than one POST per row that a screen change could shorten.
+	bool whole_album = view_kind == VIEW_ALBUM_TRACKS && !view_library_source &&
+					   list_source_id[0] && shown_count > 0 &&
+					   (list_bulk_all || (list_selecting && list_sel_count == shown_count));
+	if (whole_album) {
+		amp_task_t *task = calloc(1, sizeof(*task));
+		if (!task) {
+			toast_error("amp_out_of_memory");
+			return;
+		}
+		task->kind = AMP_TASK_ADD_LIBRARY;
+		task->view = VIEW_SEARCH_ALBUMS;
+		task->library = false;
+		task->songs = calloc(1, sizeof(*task->songs));
+		if (!task->songs) {
+			free(task);
+			toast_error("amp_out_of_memory");
+			return;
+		}
+		task->songs[0] = shown[0];
+		snprintf(task->songs[0].id, sizeof(task->songs[0].id), "%s", list_source_id);
+		if (list_source_term[0]) {
+			snprintf(task->songs[0].title, sizeof(task->songs[0].title), "%s",
+					 list_source_term);
+		} else if (shown[0].album[0]) {
+			snprintf(task->songs[0].title, sizeof(task->songs[0].title), "%s",
+					 shown[0].album);
+		}
+		task->count = 1;
+		amp_task_launch(task);
 		return;
 	}
 	amp_task_start(AMP_TASK_ADD_LIBRARY, view_kind, view_is_account_library(), indices, count);
@@ -2809,6 +3165,12 @@ static void list_more_cb(lv_event_t *e) {
 	bool library_collection_page = view_library_source && list_source_id[0] &&
 								   (view_kind == VIEW_ALBUM_TRACKS ||
 									view_kind == VIEW_PLAYLIST_TRACKS);
+	bool all_downloaded = false;
+	if (tracks) {
+		int idxs[AMP_PAGE_MAX];
+		int cnt = action_indices(idxs);
+		all_downloaded = indices_all_downloaded(idxs, cnt);
+	}
 	if (!selecting && library_artist_page) {
 		items[n++] = (popover_item_t){"amp_show_in_apple_music",
 									  artist_show_in_apple_music_cb, NULL, false, false};
@@ -2826,11 +3188,21 @@ static void list_more_cb(lv_event_t *e) {
 			items[n++] = (popover_item_t){"amp_add_to_library", list_add_btn_click, NULL, false, false};
 		}
 		if (!artist_rows) {
-			items[n++] = (popover_item_t){"trackmenu_keep_on_card", list_download_btn_click, NULL, false, false};
+			if (tracks && all_downloaded) {
+				items[n++] = (popover_item_t){"amp_remove_download", row_remove_download_cb, NULL, false, false};
+				items[n++] = (popover_item_t){"amp_redownload", row_redownload_cb, NULL, false, false};
+			} else {
+				items[n++] = (popover_item_t){"trackmenu_keep_on_card", list_download_btn_click, NULL, false, false};
+			}
 		}
 	} else {
 		if (!artist_rows) {
-			items[n++] = (popover_item_t){"trackmenu_keep_on_card", list_download_btn_click, NULL, false, false};
+			if (tracks && all_downloaded) {
+				items[n++] = (popover_item_t){"amp_remove_download", row_remove_download_cb, NULL, false, false};
+				items[n++] = (popover_item_t){"amp_redownload", row_redownload_cb, NULL, false, false};
+			} else {
+				items[n++] = (popover_item_t){"trackmenu_keep_on_card", list_download_btn_click, NULL, false, false};
+			}
 		}
 		if (!artist_rows && !account_lib) {
 			items[n++] = (popover_item_t){"amp_add_to_library", list_add_btn_click, NULL, false, false};
@@ -2984,7 +3356,13 @@ static void row_menu_cb(lv_event_t *e) {
 		items[n++] = (popover_item_t){"amp_add_to_library", row_add_library_cb, NULL, false, false};
 	}
 	if (!artist_rows) {
-		items[n++] = (popover_item_t){"trackmenu_keep_on_card", row_download_cb, NULL, false, false};
+		if (tracks && index >= 0 && index < shown_count &&
+			ampkeep_song_downloaded(&shown[index])) {
+			items[n++] = (popover_item_t){"amp_remove_download", row_remove_download_cb, NULL, false, false};
+			items[n++] = (popover_item_t){"amp_redownload", row_redownload_cb, NULL, false, false};
+		} else {
+			items[n++] = (popover_item_t){"trackmenu_keep_on_card", row_download_cb, NULL, false, false};
+		}
 	}
 	items[n++] = (popover_item_t){"amp_credits", row_credits_cb, NULL, false, false};
 	popover_show(lv_event_get_current_target(e), items, n);
@@ -3182,8 +3560,10 @@ static void add_list_rows(int from, int to) {
 		char art[QOBUZART_URL_MAX];
 		row_art_url(&shown[i], art, sizeof(art));
 		const char *sub = shown[i].artist[0] ? shown[i].artist : shown[i].album;
-		make_list_row(shown[i].title, sub, icon, tone, art, chevron,
-					  view_is_track_list(view_kind), row_cb, i);
+		bool track = view_is_track_list(view_kind);
+		bool downloaded = track && ampkeep_song_downloaded(&shown[i]);
+		make_list_row(shown[i].title, sub, icon, tone, art, chevron, track, downloaded,
+					  row_cb, i);
 	}
 }
 
@@ -3239,6 +3619,7 @@ static void rebuild_list(void) {
 		list_rows_check[i] = NULL;
 		list_rows_menu[i] = NULL;
 		list_rows_ring[i] = NULL;
+		list_rows_dl[i] = NULL;
 	}
 	art_forget_rows();
 	list_more_row = NULL;
@@ -3429,6 +3810,7 @@ static void clear_tab_caches(void) {
 		tab_loaded_at[i] = 0;
 		tab_errors[i][0] = '\0';
 	}
+	lib_recent_clear();
 }
 
 static void *shelf_pack(amp_tab_t tab, int shelf, int item) {
@@ -3447,6 +3829,8 @@ static void select_tab(amp_tab_t tab) {
 	main_rebuild();
 	if (tab <= AMP_TAB_RADIO) {
 		maybe_refresh_tab(tab);
+	} else if (tab == AMP_TAB_LIBRARY) {
+		lib_recent_maybe_refresh();
 	}
 }
 
@@ -3730,6 +4114,135 @@ static void build_shelf_page(amp_tab_t tab) {
 	art_request_visible();
 }
 
+static int lib_recent_order[AMP_LIB_ALBUMS_MAX];
+
+static int lib_recent_cmp(int a, int b) {
+	const ampapi_song_t *A = &lib_recent_albums[a];
+	const ampapi_song_t *B = &lib_recent_albums[b];
+	if (lib_recent_sort == 0) {
+		if (A->added_key != B->added_key) {
+			return A->added_key > B->added_key ? -1 : 1;
+		}
+		return 0; // same moment: keep the server's newest-first order
+	}
+	int c = strcasecmp(A->title, B->title);
+	if (c != 0) {
+		return c;
+	}
+	return strcasecmp(A->artist, B->artist);
+}
+
+static void lib_recent_build_order(void) {
+	int n = lib_recent_count < AMP_LIB_ALBUMS_MAX ? lib_recent_count : AMP_LIB_ALBUMS_MAX;
+	for (int i = 0; i < n; i++) {
+		lib_recent_order[i] = i;
+	}
+	for (int i = 1; i < n; i++) {
+		int key = lib_recent_order[i];
+		int j = i - 1;
+		while (j >= 0 && lib_recent_cmp(key, lib_recent_order[j]) < 0) {
+			lib_recent_order[j + 1] = lib_recent_order[j];
+			j--;
+		}
+		lib_recent_order[j + 1] = key;
+	}
+}
+
+static void lib_recent_sort_cb(lv_event_t *e) {
+	int value = (int)(intptr_t)lv_event_get_user_data(e);
+	if (value < 0 || value > 1 || value == lib_recent_sort) {
+		return;
+	}
+	lib_recent_sort = value;
+	main_rebuild();
+}
+
+static void lib_recent_album_open_cb(lv_event_t *e) {
+	if (busy || switcher_back_drag_active()) {
+		return;
+	}
+	int index = (int)(intptr_t)lv_event_get_user_data(e);
+	if (!lib_recent_albums || index < 0 || index >= lib_recent_count) {
+		return;
+	}
+	ampapi_song_t *song = &lib_recent_albums[index];
+	drill_open(JOB_DRILL, VIEW_ALBUM_TRACKS, true, song->id, song->title);
+}
+
+static void lib_recent_album_row(const ampapi_song_t *song, int index, int *art_idx) {
+	bool compact = bp_is_tempotec_v1();
+	lv_obj_t *row = lv_btn_create(main_content);
+	lv_obj_set_width(row, lv_pct(100));
+	lv_obj_set_height(row, LV_SIZE_CONTENT);
+	lv_obj_set_style_min_height(row, compact ? 52 : 74, 0);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	if (compact && theme_uses_function_glyphs()) {
+		lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_border_width(row, 0, 0);
+		lv_obj_set_style_radius(row, 8, 0);
+	}
+	lv_obj_set_style_pad_left(row, compact ? 7 : 14, 0);
+	lv_obj_set_style_pad_right(row, compact ? 7 : 12, 0);
+	lv_obj_set_style_pad_ver(row, compact ? 5 : 8, 0);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+						  LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(row, compact ? 7 : 12, 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_add_event_cb(row, lib_recent_album_open_cb, LV_EVENT_SHORT_CLICKED,
+						(void *)(intptr_t)index);
+
+	lv_obj_t *ic = lv_image_create(row);
+	int sz = compact ? 42 : 52;
+	lv_obj_set_size(ic, sz, sz);
+	lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CENTER);
+	lv_image_set_src(ic, &icon_music_note);
+	lv_obj_add_style(ic, &theme_style_icon, 0);
+	lv_obj_set_style_image_recolor(ic, theme()->text_secondary, 0);
+	lv_obj_set_style_image_recolor_opa(ic, LV_OPA_COVER, 0);
+	lv_obj_set_event_bubble(ic, true);
+	if (*art_idx < AMP_ART_MAX) {
+		row_thumbs[*art_idx] = ic;
+		if (song->artwork[0]) {
+			char url[512];
+			ampapi_artwork_url(song->artwork, sz, url, sizeof(url));
+			snprintf(row_cover_url[*art_idx], sizeof(row_cover_url[0]), "%s", url);
+		} else {
+			row_cover_url[*art_idx][0] = '\0';
+		}
+		(*art_idx)++;
+	}
+
+	lv_obj_t *col = lv_obj_create(row);
+	lv_obj_remove_style_all(col);
+	lv_obj_set_flex_grow(col, 1);
+	lv_obj_set_width(col, 0);
+	lv_obj_set_height(col, LV_SIZE_CONTENT);
+	lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_style_pad_row(col, 1, 0);
+	lv_obj_set_clickable(col, false);
+	lv_obj_t *title = lv_label_create(col);
+	lv_label_set_text(title, song->title);
+	lv_obj_set_width(title, lv_pct(100));
+	lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+	lv_obj_set_style_text_font(title, compact ? &font_ui_18 : &font_ui_24, 0);
+	lv_obj_add_style(title, &theme_style_text, 0);
+	if (song->artist[0]) {
+		lv_obj_t *sub = lv_label_create(col);
+		lv_label_set_text(sub, song->artist);
+		lv_obj_set_width(sub, lv_pct(100));
+		lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+		lv_obj_set_style_text_font(sub, compact ? &font_ui_16 : &font_ui_18, 0);
+		lv_obj_add_style(sub, &theme_style_text_dim, 0);
+	}
+	lv_obj_t *chev = lv_image_create(row);
+	icon_box(chev, &icon_chevron_right, compact ? 16 : 20);
+	lv_obj_set_style_image_recolor(chev, theme()->text_secondary, 0);
+	lv_obj_set_style_image_recolor_opa(chev, LV_OPA_COVER, 0);
+}
+
 static void build_library_tab(void) {
 	for (int i = 0; i < 4; i++) {
 		const lv_image_dsc_t *icon;
@@ -3773,6 +4286,43 @@ static void build_library_tab(void) {
 		lv_obj_set_style_image_recolor(chev, theme()->text_secondary, 0);
 		lv_obj_set_style_image_recolor_opa(chev, LV_OPA_COVER, 0);
 	}
+
+	lv_obj_t *pills_parent = NULL;
+	settingsrow_pills(main_content, "amp_recently_added", &pills_parent);
+	lv_obj_t *pill_added = settingsrow_pill_text(pills_parent, tr("amp_sort_added"), 0,
+												 lib_recent_sort_cb);
+	lv_obj_t *pill_abc = settingsrow_pill_text(pills_parent, tr("amp_sort_abc"), 1,
+											   lib_recent_sort_cb);
+	settingsrow_pill_active(pill_added, lib_recent_sort == 0);
+	settingsrow_pill_active(pill_abc, lib_recent_sort == 1);
+
+	if (lib_recent_loading && lib_recent_count == 0) {
+		shelf_note_label(tr("loading"), true);
+		return;
+	}
+	if (lib_recent_count == 0) {
+		if (lib_recent_error[0]) {
+			shelf_note_label(tr("amp_load_failed"), true);
+			char detail[160];
+			snprintf(detail, sizeof(detail), "%.140s", lib_recent_error);
+			shelf_note_label(detail, true);
+		} else if (lib_recent_loaded) {
+			shelf_note_label(tr("amp_no_results"), true);
+		} else {
+			shelf_note_label(tr("loading"), true);
+		}
+		return;
+	}
+	lib_recent_build_order();
+	int art_idx = 0;
+	for (int oi = 0; oi < lib_recent_count && oi < AMP_LIB_ALBUMS_MAX; oi++) {
+		int idx = lib_recent_order[oi];
+		lib_recent_album_row(&lib_recent_albums[idx], idx, &art_idx);
+	}
+	art_count = art_idx < AMP_ART_MAX ? art_idx : AMP_ART_MAX;
+	lv_obj_update_layout(main_content);
+	art_wake();
+	art_request_visible();
 }
 
 static void recent_search_cb(lv_event_t *e) {
@@ -4422,11 +4972,33 @@ static void radio_refill_tick(void) {
 // segment share while every other row's ring stays hidden. Once the worker
 // clears, all the rings hide again and the finished track is whatever the
 // library makes of it.
+// Repaint each track row's grey local-download mark from the card. Cheap
+// enough for list rebuilds and download completions; not polled every tick.
+static void update_download_marks(void) {
+	if (!view_is_track_list(view_kind) || !shown) {
+		return;
+	}
+	for (int i = 0; i < AMP_PAGE_MAX; i++) {
+		lv_obj_t *mark = list_rows_dl[i];
+		if (!mark) {
+			continue;
+		}
+		bool downloaded = i < shown_count && ampkeep_song_downloaded(&shown[i]);
+		lv_obj_set_hidden(mark, !downloaded);
+	}
+}
+
+static bool download_was_active;
+
 static void update_download_rings(void) {
 	char dl_id[128];
 	int dl_pct = 0;
 	bool dl_running = false;
 	ampkeep_download_status(dl_id, sizeof(dl_id), &dl_pct, &dl_running);
+	if (download_was_active && !dl_running) {
+		update_download_marks();
+	}
+	download_was_active = dl_running;
 	int dl_index = -1;
 	if (dl_running && dl_id[0] && view_is_track_list(view_kind)) {
 		for (int i = 0; i < shown_count && i < AMP_PAGE_MAX; i++) {

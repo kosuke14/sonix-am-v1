@@ -2946,7 +2946,8 @@ bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds)
 	return true;
 }
 
-bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void)) {
+bool decoder_wait_buffered_tick(decoder_t *dec, bool (*abort)(void), void (*tick)(void *),
+								void *tick_user) {
 	if (!dec || !dec->buffered) {
 		return true;
 	}
@@ -2954,9 +2955,15 @@ bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void)) {
 		// Opened with an initial reserve; later reads wait inside growfile and
 		// honour the abort callback. There is no ring watermark to wait for.
 		(void)abort;
+		(void)tick;
+		(void)tick_user;
 		return true;
 	}
-	return streambridge_wait_decode(dec->buffered, abort);
+	return streambridge_wait_decode_tick(dec->buffered, abort, tick, tick_user);
+}
+
+bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void)) {
+	return decoder_wait_buffered_tick(dec, abort, NULL, NULL);
 }
 
 bool decoder_buffered_failed(const decoder_t *dec) {

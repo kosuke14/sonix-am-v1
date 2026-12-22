@@ -36,6 +36,7 @@
 #include "src/gui/shell/gestures.h"
 #include "src/gui/shell/quickpanel.h"
 #include "src/gui/shell/scrolltext.h"
+#include "src/gui/streaming/amppage.h"
 #include "src/gui/nowplaying/trackmenu.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
@@ -6163,6 +6164,9 @@ static void amp_fav_done_async(void *user) {
 								  ? amp_fav_library_id
 								  : "");
 		}
+		if (job->want) {
+			amppage_library_changed();
+		}
 	} else {
 		if (strcmp(amp_fav_path, job->path) == 0) {
 			amp_fav_state = !job->want;
@@ -6244,8 +6248,73 @@ worker_done:
 	return NULL;
 }
 
-static void amp_favorite_toggle(const char *path, const ampapi_song_t *song) {
-	if (!path || !path[0] || !song) {
+typedef struct {
+	char track_id[128];
+	char album_id[128];
+	char album_title[256];
+} amp_lib_added_t;
+
+static void amp_lib_added_async(void *user) {
+	amp_lib_added_t *job = user;
+	if (!job) {
+		return;
+	}
+	if (job->track_id[0]) {
+		amp_lib_entry_t *e = amp_lib_cache_find(job->track_id);
+		if (e) {
+			e->in_library = true;
+		} else {
+			amp_lib_cache_put(job->track_id, true, "");
+		}
+	}
+	bool match = false;
+	if (amp_fav_path[0]) {
+		ampapi_song_t cur;
+		if (ampstream_song_for(amp_fav_path, &cur)) {
+			if (job->track_id[0] && strcmp(amp_song_key(&cur), job->track_id) == 0) {
+				match = true;
+			}
+			if (!match && job->album_id[0] && cur.album_id[0] &&
+				strcmp(cur.album_id, job->album_id) == 0) {
+				match = true;
+			}
+			if (!match && job->album_title[0] && cur.album[0] &&
+				strcmp(cur.album, job->album_title) == 0) {
+				match = true;
+			}
+		}
+	}
+	if (match) {
+		amp_fav_state = true;
+		amp_fav_known = true;
+		amp_fav_library_id[0] = '\0';
+		amp_fav_generation++;
+	}
+	update_fav_button();
+	free(job);
+}
+
+void player_amp_library_added(const char *track_id, const char *album_id,
+							  const char *album_title) {
+	amp_lib_added_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		return;
+	}
+	if (track_id) {
+		snprintf(job->track_id, sizeof(job->track_id), "%s", track_id);
+	}
+	if (album_id) {
+		snprintf(job->album_id, sizeof(job->album_id), "%s", album_id);
+	}
+	if (album_title) {
+		snprintf(job->album_title, sizeof(job->album_title), "%s", album_title);
+	}
+	if (!gui_post(amp_lib_added_async, job)) {
+		free(job);
+	}
+}
+
+static void amp_favorite_toggle(const char *path, const ampapi_song_t *song) {	if (!path || !path[0] || !song) {
 		return;
 	}
 	const char *id = (song->id[0] == 'i' && song->id[1] == '.')

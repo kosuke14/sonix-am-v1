@@ -165,6 +165,9 @@ uint64_t decoder_seekable_limit(decoder_t *dec);
 // include pause here without leaving a codec halfway through an input read.
 bool decoder_is_buffered(const decoder_t *dec);
 bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void));
+// Same wait, calling tick(tick_user) while a buffered stream refills.
+bool decoder_wait_buffered_tick(decoder_t *dec, bool (*abort)(void), void (*tick)(void *),
+								void *tick_user);
 bool decoder_buffered_failed(const decoder_t *dec);
 // Apple Music's local growing-file stream (buffered lease + amp_file). It gets
 // a shorter rebuffer window than Qobuz/local downloads: the paced producer

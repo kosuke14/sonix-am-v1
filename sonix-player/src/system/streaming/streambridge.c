@@ -634,7 +634,8 @@ static bool aborted_locked(streambridge_t *b, streambridge_abort_fn abort) {
 	return stop;
 }
 
-static bool wait_for(streambridge_t *b, size_t target, streambridge_abort_fn abort) {
+static bool wait_for(streambridge_t *b, size_t target, streambridge_abort_fn abort,
+					 void (*tick)(void *), void *tick_user) {
 	struct timespec deadline = after_ms(READER_TIMEOUT * 1000);
 	unsigned generation = b->generation;
 	while (current(b, generation) && !b->eof && buffered(b) < target) {
@@ -659,8 +660,16 @@ static bool wait_for(streambridge_t *b, size_t target, streambridge_abort_fn abo
 				return false;
 			}
 		}
-		struct timespec tick = after_ms(100);
-		pthread_cond_timedwait(&b->changed, &b->lock, &tick);
+		if (tick) {
+			// Call the tick without the ring lock: it may block briefly on
+			// the audio device, and the producer must keep filling the ring.
+			pthread_mutex_unlock(&b->lock);
+			tick(tick_user);
+			pthread_mutex_lock(&b->lock);
+		} else {
+			struct timespec wait_tick = after_ms(100);
+			pthread_cond_timedwait(&b->changed, &b->lock, &wait_tick);
+		}
 	}
 	return current(b, generation) && buffered(b) > 0;
 }
@@ -689,20 +698,25 @@ void streambridge_wait_source_idle(streambridge_t *b, int timeout_ms) {
 bool streambridge_prime(streambridge_t *b) {
 	pthread_mutex_lock(&b->lock);
 	size_t target = b->capacity < STREAMBRIDGE_PRECACHE ? b->capacity : STREAMBRIDGE_PRECACHE;
-	bool ok = wait_for(b, target, reader_abort) && !b->failed;
+	bool ok = wait_for(b, target, reader_abort, NULL, NULL) && !b->failed;
+	pthread_mutex_unlock(&b->lock);
+	return ok;
+}
+
+bool streambridge_wait_decode_tick(streambridge_t *b, streambridge_abort_fn abort,
+								   void (*tick)(void *), void *tick_user) {
+	pthread_mutex_lock(&b->lock);
+	bool ok = !b->canceled;
+	if (buffered(b) < STREAMBRIDGE_READ_LOW && !b->eof) {
+		size_t target = b->capacity < STREAMBRIDGE_PRECACHE ? b->capacity : STREAMBRIDGE_PRECACHE;
+		ok = wait_for(b, target, abort, tick, tick_user);
+	}
 	pthread_mutex_unlock(&b->lock);
 	return ok;
 }
 
 bool streambridge_wait_decode(streambridge_t *b, streambridge_abort_fn abort) {
-	pthread_mutex_lock(&b->lock);
-	bool ok = !b->canceled;
-	if (buffered(b) < STREAMBRIDGE_READ_LOW && !b->eof) {
-		size_t target = b->capacity < STREAMBRIDGE_PRECACHE ? b->capacity : STREAMBRIDGE_PRECACHE;
-		ok = wait_for(b, target, abort);
-	}
-	pthread_mutex_unlock(&b->lock);
-	return ok;
+	return streambridge_wait_decode_tick(b, abort, NULL, NULL);
 }
 
 static size_t copy_locked(streambridge_t *b, void *out, size_t bytes, bool consume) {
@@ -738,7 +752,7 @@ size_t streambridge_read(streambridge_t *b, void *out, size_t bytes) {
 	size_t done = 0;
 	unsigned generation = b->generation;
 	while (done < bytes && current(b, generation)) {
-		if (!buffered(b) && !wait_for(b, 1, reader_abort)) {
+		if (!buffered(b) && !wait_for(b, 1, reader_abort, NULL, NULL)) {
 			break;
 		}
 		size_t got = copy_locked(b, (unsigned char *)out + done, bytes - done, true);
@@ -773,7 +787,7 @@ bool streambridge_seek(streambridge_t *b, int64_t offset, bool relative) {
 	}
 	while (target > b->write_pos && current(b, generation)) {
 		copy_locked(b, NULL, buffered(b), true); // discard metadata, without a scratch buffer
-		if (!wait_for(b, 1, reader_abort)) {
+		if (!wait_for(b, 1, reader_abort, NULL, NULL)) {
 			pthread_mutex_unlock(&b->lock);
 			return false;
 		}

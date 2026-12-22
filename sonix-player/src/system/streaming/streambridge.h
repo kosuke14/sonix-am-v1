@@ -102,6 +102,11 @@ bool streambridge_prime(streambridge_t *bridge);
 // 512 KiB (or EOF), rather than trickling a few bytes per underrun. An optional
 // abort includes pause/seek, since no codec is in progress at this boundary.
 bool streambridge_wait_decode(streambridge_t *bridge, streambridge_abort_fn abort);
+// Same wait, calling tick(tick_user) every 100 ms while it is waiting. The
+// playback thread uses this to keep a Bluetooth sink fed with silence while
+// a network stream refills, so the A2DP transport never goes idle.
+bool streambridge_wait_decode_tick(streambridge_t *bridge, streambridge_abort_fn abort,
+								   void (*tick)(void *), void *tick_user);
 
 size_t streambridge_read(streambridge_t *bridge, void *out, size_t bytes);
 // For native FLAC headers: forward skips, and rewinds only to bytes still in

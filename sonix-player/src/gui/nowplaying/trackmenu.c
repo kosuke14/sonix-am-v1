@@ -1572,6 +1572,50 @@ static void amp_add_library_cb(void *user) {
 	}
 }
 
+static void amp_remove_local_cb(void *user) {
+	(void)user;
+	ampapi_song_t song;
+	if (!amp_current_song(&song)) {
+		gui_notify_popup("amp_invalid_id");
+		return;
+	}
+	char removed[768] = "";
+	if (!ampkeep_song_remove(&song, removed, sizeof(removed)) || !removed[0]) {
+		gui_notify_popup("amp_keep_failed");
+		return;
+	}
+	const char *gone[] = {removed};
+	library_remove_tracks(gone, 1);
+	toast_success("amp_removed_local");
+}
+
+static void amp_redownload_cb(void *user) {
+	(void)user;
+	ampapi_song_t song;
+	if (!amp_current_song(&song)) {
+		gui_notify_popup("amp_invalid_id");
+		return;
+	}
+	player_sheet_close(false);
+	if (ampkeep_busy() || ampkeep_album_busy()) {
+		gui_notify_popup("stream_keep_busy");
+		return;
+	}
+	char removed[768] = "";
+	if (ampkeep_song_remove(&song, removed, sizeof(removed)) && removed[0]) {
+		const char *gone[] = {removed};
+		library_remove_tracks(gone, 1);
+	}
+	if (!ampkeep_keep(&song, true)) {
+		char error[192] = "";
+		if (ampkeep_last_error(error, sizeof(error))) {
+			gui_notify_popup(error);
+		} else {
+			gui_notify_popup(gui_card_available() ? "amp_keep_failed" : "sd_card_missing");
+		}
+	}
+}
+
 static void amp_credits_cb(void *user) {
 	(void)user;
 	ampapi_song_t song;
@@ -1812,12 +1856,34 @@ void trackmenu_open(lv_obj_t *anchor) {
 		{"details", open_details_cb, NULL},
 		{"settings", open_settings_cb, NULL},
 	};
+	// The same Apple Music track once it is already on the card: the download
+	// action becomes local deletion and an explicit re-download.
+	static const popover_item_t ITEMS_AMP_DOWNLOADED[] = {
+		{"trackmenu_back", trackmenu_back_cb, NULL},
+		{"trackmenu_queue", open_queue_cb, NULL},
+		{"ab_loop", trackmenu_ab_loop_open, NULL},
+		{"amp_add_to_library", amp_add_library_cb, NULL},
+		{"show_album", open_album_cb, NULL},
+		{"show_artist", amp_show_artist_cb, NULL},
+		{"amp_remove_download", amp_remove_local_cb, NULL},
+		{"amp_redownload", amp_redownload_cb, NULL},
+		{"amp_credits", amp_credits_cb, NULL},
+		{"details", open_details_cb, NULL},
+		{"settings", open_settings_cb, NULL},
+	};
 
 	device_state_t state;
 	device_state_get(&state);
 	bool podcast = state.current_file[0] && podcastcache_is_episode(state.current_file);
 	bool tidal_track = tidalcache_owns(state.current_file);
 	bool amp_track = ampstream_owns(state.current_file);
+	bool amp_downloaded = false;
+	if (amp_track) {
+		ampapi_song_t amp_song;
+		if (ampstream_song_for(state.current_file, &amp_song)) {
+			amp_downloaded = ampkeep_song_downloaded(&amp_song);
+		}
+	}
 	// The Tidal Downloaded list is made of files already present on the card.
 	// Offering "Download" again is both misleading and useless offline.
 	bool keepable = !podcast && !tidal_track && streamkeep_is_stream_track(state.current_file);
@@ -1832,7 +1898,13 @@ void trackmenu_open(lv_obj_t *anchor) {
 	// their own action to the upstream row set. A local track gets the delete
 	// row only when the existing safety setting is enabled.
 	if (amp_track) {
-		trackmenu_show_items(anchor, ITEMS_AMP, (int)(sizeof(ITEMS_AMP) / sizeof(ITEMS_AMP[0])));
+		if (amp_downloaded) {
+			trackmenu_show_items(anchor, ITEMS_AMP_DOWNLOADED,
+								 (int)(sizeof(ITEMS_AMP_DOWNLOADED) /
+									   sizeof(ITEMS_AMP_DOWNLOADED[0])));
+		} else {
+			trackmenu_show_items(anchor, ITEMS_AMP, (int)(sizeof(ITEMS_AMP) / sizeof(ITEMS_AMP[0])));
+		}
 	} else if (keepable) {
 		trackmenu_show_items(anchor, ITEMS_KEEP, (int)(sizeof(ITEMS_KEEP) / sizeof(ITEMS_KEEP[0])));
 	} else if (tidal_track) {

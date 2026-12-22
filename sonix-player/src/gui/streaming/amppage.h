@@ -13,6 +13,9 @@ void amppage_init(gui_config_t *cfg);
 bool amppage_open_album(const char *album_id, const char *title);
 bool amppage_open_artist(const char *name);
 bool amppage_add_song_to_library(const ampapi_song_t *song);
+// Invalidate the Library tab's Recently Added shelf after a library change made
+// outside the list page (for example the Now Playing heart).
+void amppage_library_changed(void);
 
 // Apple Music credits page. `amppage_fetch_credits` asks the catalog for the
 // song's composer/credit metadata on the page worker and then opens the page;
