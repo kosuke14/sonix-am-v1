@@ -143,6 +143,7 @@ typedef struct {
 	int offset;		   // pagination offset for a list job
 	bool append;	   // append this page instead of replacing the list
 	bool shuffle;	   // JOB_PLAY_COLLECTION: shuffle the fetched tracks
+	int sort;		   // JOB_SEARCH library views: 0 = added, 1 = A-Z
 	ampapi_song_t song; // the row a JOB_PREVIEW/JOB_CREDITS works on
 	char username[128]; // the Apple ID, and its password for a sign-in
 	char password[128];
@@ -290,7 +291,7 @@ static bool lib_recent_loaded;
 static bool lib_recent_loading;
 static time_t lib_recent_loaded_at;
 static char lib_recent_error[192];
-static int lib_recent_sort; // 0 = added (newest first), 1 = ABC
+static int lib_sort_mode; // library lists: 0 = added (newest first), 1 = A-Z
 static unsigned lib_recent_generation;
 static void lib_recent_fetch(void);
 static void lib_recent_maybe_refresh(void);
@@ -501,12 +502,10 @@ if (job.kind == JOB_SEARCH) {
 					result->count = -1;
 				} else if (view_is_library((list_view_t)job.view)) {
 					if (have_me) {
-						result->count =
-							ampapi_library_kind_page(me.dev_token, me.music_user_token,
-													 view_kind_api((list_view_t)job.view),
-													 job.offset, AMP_PAGE, &result->has_more,
-													 result->songs, result->error,
-													 sizeof(result->error));
+						result->count = ampapi_library_kind_page_sorted(
+							me.dev_token, me.music_user_token, view_kind_api((list_view_t)job.view),
+							job.sort, job.offset, AMP_PAGE, &result->has_more, result->songs,
+							result->error, sizeof(result->error));
 					} else if (!result->error[0] ||
 							   strcmp(result->error, "ampnative_no_session") == 0 || strcmp(result->error, "amp_not_authenticated") == 0) {
 						result->count = -1;
@@ -1702,7 +1701,7 @@ static void search_kind_open_cb(lv_event_t *e) {
 	open_search_edit(idx);
 }
 
-static void open_library_kind_cb(lv_event_t *e) {
+static void open_library_view(list_view_t view) {
 	if (busy || switcher_back_drag_active()) {
 		return;
 	}
@@ -1713,16 +1712,46 @@ static void open_library_kind_cb(lv_event_t *e) {
 		toast_error("amp_not_authenticated");
 		return;
 	}
-	int idx = (int)(intptr_t)lv_event_get_user_data(e);
-	list_reset(VIEW_LIBRARY_SONGS + idx);
+	list_reset(view);
 	view_library_source = false;
 	list_source_kind = JOB_SEARCH;
 	list_source_library = false;
 	list_source_id[0] = '\0';
 	snprintf(list_source_term, sizeof(list_source_term), "%s", tr(view_kind_key(view_kind)));
-	job_t job = {.kind = JOB_SEARCH, .view = view_kind};
+	job_t job = {.kind = JOB_SEARCH, .view = view_kind, .sort = lib_sort_mode};
 	snprintf(job.term, sizeof(job.term), "%s", tr(view_kind_key(view_kind)));
 	submit(&job);
+}
+
+static void open_library_kind_cb(lv_event_t *e) {
+	int idx = (int)(intptr_t)lv_event_get_user_data(e);
+	if (idx < 0 || idx > 3) {
+		return;
+	}
+	open_library_view(VIEW_LIBRARY_SONGS + idx);
+}
+
+// Added / A-Z for the four library lists. The Recently Added shelf has its
+// own fixed newest-first order and offers no such switch.
+static void lib_sort_apply(int mode) {
+	if (mode < 0 || mode > 1) {
+		return;
+	}
+	if (lib_sort_mode == mode) {
+		return;
+	}
+	lib_sort_mode = mode;
+	if (view_is_library(view_kind)) {
+		open_library_view(view_kind);
+	}
+}
+
+static void lib_sort_select_cb(void *user) {
+	lib_sort_apply((int)(intptr_t)user);
+}
+
+static void lib_sort_pill_cb(lv_event_t *e) {
+	lib_sort_apply((int)(intptr_t)lv_event_get_user_data(e));
 }
 
 static void row_cb(lv_event_t *e) {
@@ -3211,6 +3240,12 @@ static void list_more_cb(lv_event_t *e) {
 			items[n++] = (popover_item_t){"amp_credits", bulk_credits_cb, NULL, false, false};
 		}
 	}
+	if (view_is_library(view_kind)) {
+		items[n++] = (popover_item_t){"amp_sort_added", lib_sort_select_cb,
+									  (void *)(intptr_t)0, lib_sort_mode == 0, false};
+		items[n++] = (popover_item_t){"amp_sort_abc", lib_sort_select_cb,
+									  (void *)(intptr_t)1, lib_sort_mode == 1, false};
+	}
 	if (n > 0) {
 		popover_show(anchor, items, n);
 	}
@@ -3602,7 +3637,7 @@ static void load_more_cb(lv_event_t *e) {
 		return;
 	}
 	job_t job = {.kind = list_source_kind, .view = view_kind, .library = list_source_library,
-				 .offset = shown_count, .append = true};
+				 .offset = shown_count, .append = true, .sort = lib_sort_mode};
 	snprintf(job.album_id, sizeof(job.album_id), "%s", list_source_id);
 	snprintf(job.term, sizeof(job.term), "%s",
 			 list_source_term[0] ? list_source_term : lv_label_get_text(list_title));
@@ -3651,6 +3686,26 @@ static void rebuild_list(void) {
 			lv_obj_set_style_text_font(section, &font_ui_16, 0);
 			lv_obj_add_style(section, &theme_style_text_dim, 0);
 		}
+	}
+	// Added / A-Z for the four account library lists, visible above the rows.
+	// The Recently Added shelf on the Library tab keeps its fixed newest-first
+	// order and never shows this control.
+	if (view_is_library(view_kind)) {
+		lv_obj_t *sort_row = lv_obj_create(list_container);
+		lv_obj_remove_style_all(sort_row);
+		lv_obj_set_width(sort_row, lv_pct(100));
+		lv_obj_set_height(sort_row, LV_SIZE_CONTENT);
+		lv_obj_set_flex_flow(sort_row, LV_FLEX_FLOW_ROW);
+		lv_obj_set_flex_align(sort_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+							  LV_FLEX_ALIGN_CENTER);
+		lv_obj_set_style_pad_column(sort_row, 8, 0);
+		lv_obj_set_scrollable(sort_row, false);
+		lv_obj_t *pill_added = settingsrow_pill_text(sort_row, tr("amp_sort_added"), 0,
+													 lib_sort_pill_cb);
+		lv_obj_t *pill_abc = settingsrow_pill_text(sort_row, tr("amp_sort_abc"), 1,
+												   lib_sort_pill_cb);
+		settingsrow_pill_active(pill_added, lib_sort_mode == 0);
+		settingsrow_pill_active(pill_abc, lib_sort_mode == 1);
 	}
 	if (!shown_count) {
 		lv_obj_t *empty = lv_label_create(list_container);
@@ -4119,17 +4174,10 @@ static int lib_recent_order[AMP_LIB_ALBUMS_MAX];
 static int lib_recent_cmp(int a, int b) {
 	const ampapi_song_t *A = &lib_recent_albums[a];
 	const ampapi_song_t *B = &lib_recent_albums[b];
-	if (lib_recent_sort == 0) {
-		if (A->added_key != B->added_key) {
-			return A->added_key > B->added_key ? -1 : 1;
-		}
-		return 0; // same moment: keep the server's newest-first order
+	if (A->added_key != B->added_key) {
+		return A->added_key > B->added_key ? -1 : 1;
 	}
-	int c = strcasecmp(A->title, B->title);
-	if (c != 0) {
-		return c;
-	}
-	return strcasecmp(A->artist, B->artist);
+	return 0; // same moment: keep the server's newest-first order
 }
 
 static void lib_recent_build_order(void) {
@@ -4146,15 +4194,6 @@ static void lib_recent_build_order(void) {
 		}
 		lib_recent_order[j + 1] = key;
 	}
-}
-
-static void lib_recent_sort_cb(lv_event_t *e) {
-	int value = (int)(intptr_t)lv_event_get_user_data(e);
-	if (value < 0 || value > 1 || value == lib_recent_sort) {
-		return;
-	}
-	lib_recent_sort = value;
-	main_rebuild();
 }
 
 static void lib_recent_album_open_cb(lv_event_t *e) {
@@ -4287,14 +4326,13 @@ static void build_library_tab(void) {
 		lv_obj_set_style_image_recolor_opa(chev, LV_OPA_COVER, 0);
 	}
 
-	lv_obj_t *pills_parent = NULL;
-	settingsrow_pills(main_content, "amp_recently_added", &pills_parent);
-	lv_obj_t *pill_added = settingsrow_pill_text(pills_parent, tr("amp_sort_added"), 0,
-												 lib_recent_sort_cb);
-	lv_obj_t *pill_abc = settingsrow_pill_text(pills_parent, tr("amp_sort_abc"), 1,
-											   lib_recent_sort_cb);
-	settingsrow_pill_active(pill_added, lib_recent_sort == 0);
-	settingsrow_pill_active(pill_abc, lib_recent_sort == 1);
+	lv_obj_t *recent_head = lv_label_create(main_content);
+	lv_label_set_text(recent_head, tr("amp_recently_added"));
+	lv_obj_set_style_text_font(recent_head, &font_ui_18, 0);
+	lv_obj_add_style(recent_head, &theme_style_text, 0);
+	lv_obj_set_width(recent_head, lv_pct(100));
+	lv_label_set_long_mode(recent_head, LV_LABEL_LONG_DOT);
+	lv_obj_set_style_pad_top(recent_head, 6, 0);
 
 	if (lib_recent_loading && lib_recent_count == 0) {
 		shelf_note_label(tr("loading"), true);

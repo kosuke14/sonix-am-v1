@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 // The catalog is Apple's public MusicKit API: the developer token in the
 // Authorization header, the account token in a Cookie -- exactly the pair the
@@ -464,9 +465,10 @@ int ampapi_search_songs(const char *dev_token, const char *music_user_token,
 							  max, error, error_size);
 }
 
-int ampapi_library_kind_page(const char *dev_token, const char *music_user_token,
-							 const char *kind, int offset, int max, bool *has_more,
-							 ampapi_song_t *out, char *error, size_t error_size) {
+static int library_kind_page_sort(const char *dev_token, const char *music_user_token,
+								  const char *kind, const char *sort_param, int offset, int max,
+								  bool *has_more, ampapi_song_t *out, char *error,
+								  size_t error_size) {
 	if (error && error_size) {
 		error[0] = '\0';
 	}
@@ -489,13 +491,17 @@ int ampapi_library_kind_page(const char *dev_token, const char *music_user_token
 						: strcmp(kind, AMPAPI_PLAYLISTS) == 0 ? ""
 															: "&include=catalog";
 	const char *lang = ampapi_language();
+	char sort_q[64] = "";
+	if (sort_param && sort_param[0]) {
+		snprintf(sort_q, sizeof(sort_q), "&sort=%s", sort_param);
+	}
 	if (offset > 0) {
 		snprintf(url, sizeof(url),
-				 "%s/v1/me/library/%.20s?limit=%d&offset=%d%s&l=%s", api_base, kind, limit,
-				 offset, extra, lang);
+				 "%s/v1/me/library/%.20s?limit=%d&offset=%d%s%s&l=%s", api_base, kind, limit,
+				 offset, extra, sort_q, lang);
 	} else {
-		snprintf(url, sizeof(url), "%s/v1/me/library/%.20s?limit=%d%s&l=%s", api_base, kind,
-				 limit, extra, lang);
+		snprintf(url, sizeof(url), "%s/v1/me/library/%.20s?limit=%d%s%s&l=%s", api_base, kind,
+				 limit, extra, sort_q, lang);
 	}
 	int rc = fetch_items_ex(url, headers, "data", "next", has_more, out, max, error,
 							error_size);
@@ -503,6 +509,13 @@ int ampapi_library_kind_page(const char *dev_token, const char *music_user_token
 		rc = dedupe_songs_by_catalog(out, rc);
 	}
 	return rc;
+}
+
+int ampapi_library_kind_page(const char *dev_token, const char *music_user_token,
+							 const char *kind, int offset, int max, bool *has_more,
+							 ampapi_song_t *out, char *error, size_t error_size) {
+	return library_kind_page_sort(dev_token, music_user_token, kind, NULL, offset, max,
+								  has_more, out, error, error_size);
 }
 
 int ampapi_library_albums_recent(const char *dev_token, const char *music_user_token,
@@ -534,6 +547,176 @@ int ampapi_library_kind(const char *dev_token, const char *music_user_token,
 						size_t error_size) {
 	return ampapi_library_kind_page(dev_token, music_user_token, kind, 0, max, NULL, out, error,
 									error_size);
+}
+
+#define AMP_LIB_ARTISTS_SORT_MAX 200
+
+typedef struct {
+	char name[256];
+	int rank;
+} amp_artist_rank_t;
+
+static int library_artist_rank(const amp_artist_rank_t *ranks, int count, const char *artist) {
+	if (!artist || !artist[0]) {
+		return 0x7fffffff;
+	}
+	for (int i = 0; i < count; i++) {
+		if (strcasecmp(ranks[i].name, artist) == 0) {
+			return ranks[i].rank;
+		}
+	}
+	return 0x7fffffff;
+}
+
+// Library artists have no dateAdded attribute and Apple rejects sort=-dateAdded
+// for them. Rank each artist by the first (newest) album they appear on in the
+// library's newest-first album list, then fetch the artists alphabetically and
+// order that full list by the rank; artists with no album in that recent window
+// keep their alphabetical order after the ranked ones.
+static int library_artists_added_page(const char *dev_token, const char *music_user_token,
+									  int offset, int max, bool *has_more, ampapi_song_t *out,
+									  char *error, size_t error_size) {
+	amp_artist_rank_t *ranks = calloc(100, sizeof(*ranks));
+	ampapi_song_t *albums = calloc(100, sizeof(*albums));
+	if (!ranks || !albums) {
+		free(ranks);
+		free(albums);
+		snprintf(error, error_size, "amp_out_of_memory");
+		return -1;
+	}
+	int nr = 0;
+	char rerr[192] = "";
+	int na = ampapi_library_albums_recent(dev_token, music_user_token, albums, 100, rerr,
+										  sizeof(rerr));
+	if (na > 0) {
+		for (int i = 0; i < na && nr < 100; i++) {
+			const char *artist = albums[i].artist;
+			if (!artist[0]) {
+				continue;
+			}
+			bool seen = false;
+			for (int j = 0; j < nr; j++) {
+				if (strcasecmp(ranks[j].name, artist) == 0) {
+					seen = true;
+					break;
+				}
+			}
+			if (!seen) {
+				snprintf(ranks[nr].name, sizeof(ranks[nr].name), "%s", artist);
+				ranks[nr].rank = nr;
+				nr++;
+			}
+		}
+	}
+	free(albums);
+
+	ampapi_song_t *all = calloc(AMP_LIB_ARTISTS_SORT_MAX, sizeof(*all));
+	int *order = calloc(AMP_LIB_ARTISTS_SORT_MAX, sizeof(*order));
+	int *arank = calloc(AMP_LIB_ARTISTS_SORT_MAX, sizeof(*arank));
+	if (!all || !order || !arank) {
+		free(all);
+		free(order);
+		free(arank);
+		free(ranks);
+		snprintf(error, error_size, "amp_out_of_memory");
+		return -1;
+	}
+	int total = 0;
+	bool more = false;
+	int off = 0;
+	while (off < AMP_LIB_ARTISTS_SORT_MAX) {
+		int want = AMP_LIB_ARTISTS_SORT_MAX - off;
+		if (want > 100) {
+			want = 100;
+		}
+		bool page_more = false;
+		int n = library_kind_page_sort(dev_token, music_user_token, AMPAPI_ARTISTS, "name",
+									   off, want, &page_more, all + total, error, error_size);
+		if (n < 0) {
+			free(all);
+			free(order);
+			free(arank);
+			free(ranks);
+			return n;
+		}
+		total += n;
+		more = page_more;
+		if (!page_more || n == 0) {
+			break;
+		}
+		off += want;
+		if (off >= AMP_LIB_ARTISTS_SORT_MAX) {
+			break;
+		}
+	}
+	if (has_more) {
+		*has_more = false;
+	}
+	if (total <= 0) {
+		free(all);
+		free(order);
+		free(arank);
+		free(ranks);
+		return total;
+	}
+	for (int i = 0; i < total; i++) {
+		order[i] = i;
+		arank[i] = library_artist_rank(ranks, nr, all[i].title);
+	}
+	// Stable insertion sort: ranked artists newest first, then the rest in the
+	// alphabetical order the server returned them in.
+	for (int i = 1; i < total; i++) {
+		int key = order[i];
+		int j = i - 1;
+		while (j >= 0 && arank[key] < arank[order[j]]) {
+			order[j + 1] = order[j];
+			j--;
+		}
+		order[j + 1] = key;
+	}
+	int start = offset;
+	int n = 0;
+	if (start < total) {
+		for (int i = start; i < total && n < max; i++) {
+			out[n++] = all[order[i]];
+		}
+	}
+	if (has_more) {
+		*has_more = (start + n < total) ||
+					(more && total >= AMP_LIB_ARTISTS_SORT_MAX);
+	}
+	free(all);
+	free(order);
+	free(arank);
+	free(ranks);
+	return n;
+}
+
+int ampapi_library_kind_page_sorted(const char *dev_token, const char *music_user_token,
+									const char *kind, int sort_mode, int offset, int max,
+									bool *has_more, ampapi_song_t *out, char *error,
+									size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (has_more) {
+		*has_more = false;
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max <= 0 || offset < 0 || !valid_kind(kind) || (sort_mode != 0 && sort_mode != 1)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	if (sort_mode == 1) {
+		return library_kind_page_sort(dev_token, music_user_token, kind, "name", offset, max,
+									  has_more, out, error, error_size);
+	}
+	if (strcmp(kind, AMPAPI_ARTISTS) == 0) {
+		return library_artists_added_page(dev_token, music_user_token, offset, max, has_more,
+										  out, error, error_size);
+	}
+	return library_kind_page_sort(dev_token, music_user_token, kind, "-dateAdded", offset, max,
+								  has_more, out, error, error_size);
 }
 
 int ampapi_collection_page(const char *dev_token, const char *music_user_token,

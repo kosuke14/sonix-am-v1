@@ -332,6 +332,31 @@ int ampapi_library_kind_page(const char *dev_token, const char *music_user_token
 	if (has_more) { *has_more = false; }
 	return ampapi_library_kind(dev_token, music_user_token, kind, out, max, error, error_size);
 }
+static int test_library_sort_mode;
+static int test_library_sort_calls;
+static bool test_library_sort_fake;
+int ampapi_library_kind_page_sorted(const char *dev_token, const char *music_user_token,
+									const char *kind, int sort_mode, int offset, int max,
+									bool *has_more, ampapi_song_t *out, char *error,
+									size_t error_size) {
+	test_library_sort_calls++;
+	test_library_sort_mode = sort_mode;
+	if (test_library_sort_fake && kind && strcmp(kind, AMPAPI_ALBUMS) == 0 && out && max >= 2) {
+		if (has_more) { *has_more = false; }
+		memset(out, 0, 2 * sizeof(*out));
+		const char *first_title = sort_mode == 0 ? "Zeta Album" : "Alpha Album";
+		const char *second_title = sort_mode == 0 ? "Alpha Album" : "Zeta Album";
+		snprintf(out[0].id, sizeof(out[0].id), "%s", "l.z");
+		snprintf(out[0].title, sizeof(out[0].title), "%s", first_title);
+		snprintf(out[0].artist, sizeof(out[0].artist), "%s", "Sort Artist");
+		snprintf(out[1].id, sizeof(out[1].id), "%s", "l.a");
+		snprintf(out[1].title, sizeof(out[1].title), "%s", second_title);
+		snprintf(out[1].artist, sizeof(out[1].artist), "%s", "Sort Artist");
+		return 2;
+	}
+	return ampapi_library_kind_page(dev_token, music_user_token, kind, offset, max, has_more,
+									out, error, error_size);
+}
 int ampapi_artist_top_songs(const char *dev_token, const char *music_user_token,
 							const char *storefront, const char *artist_id, ampapi_song_t *out,
 							int max, char *error, size_t error_size) {
@@ -782,6 +807,8 @@ static lv_obj_t *button_with_icon(lv_obj_t *root, const void *src) {
 	return img;
 }
 
+static lv_obj_t *corner_button_with_icon(lv_obj_t *screen, const void *src);
+
 static bool wait_for_text(const char *text) {
 	for (int i = 0; i < 40; i++) {
 		usleep(20000);
@@ -792,6 +819,34 @@ static bool wait_for_text(const char *text) {
 		}
 	}
 	return find_label_with_text(lv_screen_active(), text) != NULL;
+}
+
+static bool label_text_before(const char *first, const char *second) {
+	char labels[128][128];
+	int count = 0;
+	collect_labels(lv_screen_active(), labels, 128, &count);
+	int a = -1, b = -1;
+	for (int i = 0; i < count; i++) {
+		if (strcmp(labels[i], first) == 0) {
+			a = i;
+		}
+		if (strcmp(labels[i], second) == 0) {
+			b = i;
+		}
+	}
+	return a >= 0 && b >= 0 && a < b;
+}
+
+static void wait_label_order(const char *first, const char *second) {
+	for (int i = 0; i < 60; i++) {
+		usleep(20000);
+		lv_tick_inc(100);
+		lv_timer_handler();
+		if (label_text_before(first, second)) {
+			return;
+		}
+	}
+	assert(label_text_before(first, second));
 }
 static void load_main_again(void) {
 	stack_push(amp_screen);
@@ -1254,37 +1309,46 @@ static void test_setup_lib_recent(void) {
 static void test_library_recent_and_sort(void) {
 	test_signed_in = true;
 	test_setup_lib_recent();
+	test_library_sort_fake = false;
 	load_main_again();
 	lv_obj_t *lib_tab = button_with_label(lv_screen_active(), tr("amp_tab_library"));
 	assert(lib_tab);
 	press(lib_tab);
 	assert(wait_for_text("Zeta Album"));
-	char labels[128][128];
-	int count = 0;
-	collect_labels(lv_screen_active(), labels, 128, &count);
-	int iz = -1, ia = -1;
-	for (int i = 0; i < count; i++) {
-		if (strcmp(labels[i], "Zeta Album") == 0) iz = i;
-		if (strcmp(labels[i], "Alpha Album") == 0) ia = i;
-	}
-	assert(iz >= 0 && ia >= 0 && iz < ia);
-	lv_obj_t *abc = button_with_label(lv_screen_active(), tr("amp_sort_abc"));
+	// Recently Added is always newest-first and carries no sort switch.
+	wait_label_order("Zeta Album", "Alpha Album");
+	assert(!button_with_label(lv_screen_active(), tr("amp_sort_abc")));
+
+	// The four library lists carry the Added / A-Z switch in their menu. The
+	// stub returns rows in the order for the requested mode.
+	test_library_sort_fake = true;
+	lv_obj_t *albums_kind = button_with_label(lv_screen_active(), tr("amp_kind_albums"));
+	assert(albums_kind);
+	press(albums_kind);
+	wait_label_order("Zeta Album", "Alpha Album");
+	assert(test_library_sort_mode == 0);
+	lv_obj_t *more = corner_button_with_icon(lv_screen_active(), &icon_ellipsis_vertical);
+	assert(more);
+	press(more);
+	assert(find_label_with_text(lv_layer_top(), tr("amp_sort_added")));
+	assert(find_label_with_text(lv_layer_top(), tr("amp_sort_abc")));
+	lv_obj_t *abc = button_with_label(lv_layer_top(), tr("amp_sort_abc"));
 	assert(abc);
 	press(abc);
-	count = 0;
-	collect_labels(lv_screen_active(), labels, 128, &count);
-	iz = ia = -1;
-	for (int i = 0; i < count; i++) {
-		if (strcmp(labels[i], "Zeta Album") == 0) iz = i;
-		if (strcmp(labels[i], "Alpha Album") == 0) ia = i;
-	}
-	assert(iz >= 0 && ia >= 0 && ia < iz);
-	lv_obj_t *alpha = button_with_label(lv_screen_active(), "Alpha Album");
-	assert(alpha);
-	press_short(alpha);
-	assert(wait_for_text("Track Row"));
+	wait_label_order("Alpha Album", "Zeta Album");
+	assert(test_library_sort_mode == 1);
+
+	more = corner_button_with_icon(lv_screen_active(), &icon_ellipsis_vertical);
+	assert(more);
+	press(more);
+	lv_obj_t *added = button_with_label(lv_layer_top(), tr("amp_sort_added"));
+	assert(added);
+	press(added);
+	wait_label_order("Zeta Album", "Alpha Album");
+	assert(test_library_sort_mode == 0);
+	test_library_sort_fake = false;
 	test_lib_recent_count = 0;
-	printf("PASS library Recently Added shelf and Added/A-Z sorting\n");
+	printf("PASS library Recently Added fixed added order and library Added/A-Z sorting\n");
 }
 
 static void test_local_download_mark_and_actions(void) {

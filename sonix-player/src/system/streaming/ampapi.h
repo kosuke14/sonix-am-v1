@@ -94,6 +94,14 @@ int ampapi_library_kind_page(const char *dev_token, const char *music_user_token
 							 const char *kind, int offset, int max, bool *has_more,
 							 ampapi_song_t *out, char *error, size_t error_size);
 
+// Same library page with an explicit order: 0 = newly added first (dateAdded
+// descending; artists ordered by their newest added album), 1 = A-Z. The
+// Recently Added shelf does not use this; it is always dateAdded order.
+int ampapi_library_kind_page_sorted(const char *dev_token, const char *music_user_token,
+									const char *kind, int sort_mode, int offset, int max,
+									bool *has_more, ampapi_song_t *out, char *error,
+									size_t error_size);
+
 // The newest library albums first (sort=-dateAdded), carrying each album's
 // catalog counterpart (play_id) and dateAdded (added_key) so the Library page
 // can show its Recently Added shelf and sort it without another round trip.

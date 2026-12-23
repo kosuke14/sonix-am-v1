@@ -140,6 +140,13 @@ static const char *LIBRARY_RECENT_JSON =
 	"{\"id\":\"1900000002\",\"type\":\"albums\",\"attributes\":{\"name\":\"Older Album\","
 	"\"artistName\":\"Old Artist\",\"trackCount\":3}}]}}}]}";
 
+static const char *LIBRARY_ARTISTS_SORT_JSON =
+	"{\"data\":["
+	"{\"id\":\"r.a\",\"type\":\"library-artists\",\"attributes\":{\"name\":\"Alpha Artist\"}},"
+	"{\"id\":\"r.n\",\"type\":\"library-artists\",\"attributes\":{\"name\":\"New Artist\"}},"
+	"{\"id\":\"r.z\",\"type\":\"library-artists\",\"attributes\":{\"name\":\"Zeta Artist\"}},"
+	"{\"id\":\"r.o\",\"type\":\"library-artists\",\"attributes\":{\"name\":\"Old Artist\"}}]}";
+
 static const char *LYRICS_JSON =
 	"{\"data\":[{\"id\":\"144001611\",\"type\":\"lyrics\",\"attributes\":{"
 	"\"ttml\":\"<?xml version=\\\"1.0\\\"?><tt><body><div>"
@@ -384,6 +391,8 @@ static void *http_serve(void *arg) {
 			body = LIBRARY_ARTIST_ALBUMS_JSON;
 		} else if (strstr(req, "/v1/me/library/albums?") && strstr(req, "sort=-dateAdded")) {
 			body = LIBRARY_RECENT_JSON;
+		} else if (strstr(req, "/v1/me/library/artists?")) {
+			body = LIBRARY_ARTISTS_SORT_JSON;
 		}
 		if (body) {
 			respond(fd, status, body);
@@ -890,6 +899,31 @@ int main(void) {
 	CHECK(strstr(req, "POST /v1/me/library?ids%5Bsongs%5D=144001611,1554086499") != NULL);
 	CHECK(strstr(req, "representation=ids") != NULL);
 	CHECK(strstr(req, "Accept-Language:") != NULL);
+
+	// Sorted library pages: explicit added and A-Z ordering.
+	memset(items, 0, sizeof(items));
+	count = ampapi_library_kind_page_sorted(dev, user, AMPAPI_SONGS, 0, 0, 8, NULL, items, error,
+											sizeof(error));
+	CHECK(count >= 0);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/me/library/songs?") != NULL);
+	CHECK(strstr(path, "sort=-dateAdded") != NULL);
+	CHECK(ampapi_library_kind_page_sorted(dev, user, AMPAPI_SONGS, 1, 0, 8, NULL, items, error,
+										  sizeof(error)) >= 0);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "sort=name") != NULL);
+	memset(items, 0, sizeof(items));
+	count = ampapi_library_kind_page_sorted(dev, user, AMPAPI_ARTISTS, 0, 0, 8, NULL, items,
+											error, sizeof(error));
+	CHECK(count == 4);
+	if (count == 4) {
+		CHECK(strcmp(items[0].title, "New Artist") == 0);
+		CHECK(strcmp(items[1].title, "Old Artist") == 0);
+		CHECK(strcmp(items[2].title, "Alpha Artist") == 0);
+		CHECK(strcmp(items[3].title, "Zeta Artist") == 0);
+	}
+	CHECK(ampapi_library_kind_page_sorted(dev, user, AMPAPI_SONGS, 2, 0, 8, NULL, items, error,
+										  sizeof(error)) == -1);
 
 	shutdown(lfd, SHUT_RDWR);
 	close(lfd);
