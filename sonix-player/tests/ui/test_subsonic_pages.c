@@ -162,6 +162,9 @@ void confirm_show(const char *title, const char *message, const char *ok_label, 
 	confirm_state.on_ok = on_ok;
 	confirm_state.user = user;
 }
+void confirm_notice(const char *title, const char *message) {
+	confirm_show(title, message, "ok", NULL, NULL);
+}
 
 static int queued_count;
 static char queued_paths[8][576];

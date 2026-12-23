@@ -5262,10 +5262,26 @@ static void poll_cb(lv_timer_t *timer) {
 	}
 
 	// The same 90%-progress prefetch the subsonic page drives, and the one
-	// error the producer wants the GUI to show.
+	// error the producer wants the GUI to show. When the stream has actually
+	// stopped, a modal notice keeps the reason readable and tells the listener
+	// that Play resumes from the same point; a prefetch warning that left
+	// playback running stays a toast.
 	char error[192];
 	if (ampstream_take_error(error, sizeof(error))) {
-		toast_error(error);
+		if (audio_get_status() != AUDIO_STATUS_PLAYING) {
+			const char *why = error[0] ? error : "amp_stream_failed";
+			const char *why_tr = tr(why);
+			if (why_tr && why_tr != why) {
+				why = why_tr;
+			}
+			char detail[96];
+			snprintf(detail, sizeof(detail), tr("stream_error_detail"), why);
+			char message[256];
+			snprintf(message, sizeof(message), "%s\n\n%s", tr("stream_stopped_note"), detail);
+			confirm_notice("stream_stopped_title", message);
+		} else {
+			toast_error(error);
+		}
 	}
 
 	if (audio_get_status() == AUDIO_STATUS_PLAYING) {

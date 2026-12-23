@@ -156,6 +156,14 @@ void audio_stop_and_wait(int timeout_ms);
 
 audio_status_t audio_get_status(void);
 
+// True when the track stopped short of its end (a stream failed or was cut
+// short) and a resume point was kept. `position` receives the seconds where
+// it stopped. The point is consumed by the call, so the next Play press
+// resumes there once and a later natural end or deliberate stop starts fresh.
+// A path that does not match the stopped track clears the stale point and
+// returns false.
+bool audio_take_resume_position(const char *filepath, double *position);
+
 // Returns true exactly once if the current track reached its end on its own
 // since the last call, clearing the internal flag. User-initiated stops
 // (audio_stop/audio_play) do NOT set it. Lets the controller distinguish a

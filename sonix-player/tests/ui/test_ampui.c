@@ -121,7 +121,8 @@ static bool confirm_up;
 void toast_busy(const char *key) { (void)key; busy_toasts++; }
 void toast_busy_end(void) { busy_toasts--; }
 void toast_success(const char *text) { (void)text; }
-void toast_error(const char *text) { (void)text; }
+static int toast_error_calls;
+void toast_error(const char *text) { (void)text; toast_error_calls++; }
 void toast_plain(const char *text) { (void)text; }
 
 void confirm_show(const char *title, const char *message, const char *ok_label,
@@ -134,6 +135,9 @@ void confirm_show(const char *title, const char *message, const char *ok_label,
 	confirm_up = true;
 }
 void confirm_close(void) { confirm_up = false; }
+void confirm_notice(const char *title, const char *message) {
+	confirm_show(title, message, "ok", NULL, NULL);
+}
 bool confirm_visible(void) { return confirm_up; }
 void gui_notify_popup(const char *text) { (void)text; }
 bool gui_post(void (*cb)(void *), void *user) {
@@ -162,7 +166,8 @@ void player_amp_library_added(const char *track_id, const char *album_id,
 	(void)track_id; (void)album_id; (void)album_title;
 	test_player_amp_library_added_calls++;
 }
-audio_status_t audio_get_status(void) { return AUDIO_STATUS_STOPPED; }
+static audio_status_t test_audio_status = AUDIO_STATUS_STOPPED;
+audio_status_t audio_get_status(void) { return test_audio_status; }
 void audio_get_progress(double *current_secs, double *total_secs) {
 	if (current_secs) { *current_secs = 0; }
 	if (total_secs) { *total_secs = 0; }
@@ -215,9 +220,16 @@ unsigned ampstream_generation(void) { return 1; }
 void ampstream_prefetch(const char *path) { (void)path; }
 void ampstream_cancel(void) {}
 void ampstream_set_slow_start_cb(void (*cb)(int seconds)) { (void)cb; }
+static bool test_amp_error_pending;
+static char test_amp_error_text[192];
 bool ampstream_take_error(char *out, size_t size) {
-	if (out && size) { out[0] = '\0'; }
-	return false;
+	if (!test_amp_error_pending) {
+		if (out && size) { out[0] = '\0'; }
+		return false;
+	}
+	test_amp_error_pending = false;
+	if (out && size) { snprintf(out, size, "%s", test_amp_error_text); }
+	return true;
 }
 ampstream_start_state_t ampstream_start_state(const char *path) {
 	(void)path;
@@ -1507,6 +1519,40 @@ static void test_album_add_is_one_request(void) {
 	printf("PASS adding a whole album issues one album add and updates the heart\n");
 }
 
+static void test_stream_stopped_notice(void) {
+	test_signed_in = true;
+	test_audio_status = AUDIO_STATUS_STOPPED;
+	confirm_up = false;
+	last_confirm_title[0] = '\0';
+	last_confirm_message[0] = '\0';
+	snprintf(test_amp_error_text, sizeof(test_amp_error_text), "%s", "amp_fps_ckc_rejected");
+	test_amp_error_pending = true;
+	for (int i = 0; i < 40 && !confirm_up; i++) {
+		usleep(20000);
+		lv_tick_inc(500);
+		lv_timer_handler();
+	}
+	assert(confirm_up);
+	assert(strcmp(last_confirm_title, tr("stream_stopped_title")) == 0);
+	assert(strstr(last_confirm_message, "amp_fps_ckc_rejected") != NULL);
+	assert(strstr(last_confirm_message, tr("stream_stopped_note")) != NULL);
+	confirm_up = false;
+
+	// A prefetch warning that left playback going stays a toast, not a modal.
+	test_audio_status = AUDIO_STATUS_PLAYING;
+	int toasts_before = toast_error_calls;
+	test_amp_error_pending = true;
+	for (int i = 0; i < 40 && toast_error_calls == toasts_before; i++) {
+		usleep(20000);
+		lv_tick_inc(500);
+		lv_timer_handler();
+	}
+	assert(toast_error_calls > toasts_before);
+	assert(!confirm_up);
+	test_audio_status = AUDIO_STATUS_STOPPED;
+	printf("PASS stopped-stream notice carries the error and ignores running prefetch warnings\n");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	char card[] = "/tmp/sonix-ampui-XXXXXX";
@@ -1540,6 +1586,7 @@ int main(int argc, char **argv) {
 	test_local_download_mark_and_actions();
 	test_add_to_library_notifies_heart();
 	test_album_add_is_one_request();
+	test_stream_stopped_notice();
 
 	printf("ampui tests passed\n");
 	return 0;

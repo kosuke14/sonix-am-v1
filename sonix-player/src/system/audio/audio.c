@@ -643,6 +643,14 @@ static void mark_stopped_unless_replaced(void) {
 
 static double progress_current_secs = 0.0;
 
+// Where an unexpected stop left the track. A stream that dies mid-song (the
+// producer failed, the download was cut short, or the source was discarded)
+// stops the audio thread short of the declared end; pressing Play resumes
+// from here instead of restarting at 0:00. A natural end, a deliberate stop
+// and a new play request clear it. Cleared by audio_take_resume_position().
+static double resume_position_secs = -1.0;
+static char resume_position_file[512] = "";
+
 // Where the bar was when the track was paused.
 //
 // Pausing winds the decoder back over the frames that were queued but never
@@ -4133,6 +4141,10 @@ static void play_wav_file(const char *filepath) {
 				audio_command = AUDIO_CMD_STOP;
 				playback_status = AUDIO_STATUS_STOPPED;
 			}
+			if (natural_end) {
+				resume_position_secs = -1.0;
+				resume_position_file[0] = '\0';
+			}
 			track_completed = natural_end;
 			pthread_mutex_unlock(&audio_mutex);
 			played_to_the_end = natural_end;
@@ -5178,9 +5190,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			uint64_t reached = (uint64_t)(bytes_played / frame_bytes);
 			bool cut_short = decoder_buffered_failed(dec) ||
 				(declared > 0 && sample_rate > 0 && reached + (uint64_t)sample_rate < declared);
+			double stopped_at = sample_rate > 0 ? (double)reached / (double)sample_rate : 0.0;
 
 			pthread_mutex_lock(&audio_mutex);
 			bool natural_end = audio_command != AUDIO_CMD_STOP && !play_request && !cut_short;
+			bool resume_short = cut_short && !play_request && stopped_at > 0.0;
 			pthread_mutex_unlock(&audio_mutex);
 
 			if (natural_end && xfade_commit_handoff(&xfade_next)) {
@@ -5192,11 +5206,19 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 			pthread_mutex_lock(&audio_mutex);
 			natural_end = audio_command != AUDIO_CMD_STOP && !play_request && !cut_short;
+			resume_short = cut_short && !play_request && stopped_at > 0.0;
 			// A replacement can interrupt a RAM read with zero frames. Preserve
 			// its PLAY command/status; only the outgoing track has ended.
 			if (!play_request) {
 				audio_command = AUDIO_CMD_STOP;
 				playback_status = AUDIO_STATUS_STOPPED;
+			}
+			if (natural_end) {
+				resume_position_secs = -1.0;
+				resume_position_file[0] = '\0';
+			} else if (resume_short) {
+				resume_position_secs = stopped_at;
+				snprintf(resume_position_file, sizeof(resume_position_file), "%s", filepath);
 			}
 			track_completed = natural_end;
 			pthread_mutex_unlock(&audio_mutex);
@@ -5611,6 +5633,8 @@ int audio_init(void) {
 	play_request_ms = 0;
 	audio_command = AUDIO_CMD_STOP;
 	playback_status = AUDIO_STATUS_STOPPED;
+	resume_position_secs = -1.0;
+	resume_position_file[0] = '\0';
 	pthread_mutex_unlock(&audio_mutex);
 
 	int err = pthread_create(&playback_thread, NULL, playback_thread_func, NULL);
@@ -5665,6 +5689,8 @@ int audio_play(const char *filepath) {
 	stream_lossy = false;
 	stream_codec[0] = '\0';
 	track_completed = false; // fresh playback; any prior completion is consumed
+	resume_position_secs = -1.0;
+	resume_position_file[0] = '\0';
 	staged_xfade_path[0] = '\0';
 	staged_xfade_rg_q15 = 32768;
 	xfade_handoff_pending = false;
@@ -5697,6 +5723,11 @@ int audio_play_at(const char *filepath, double start_secs) {
 	if (start_secs > 0) {
 		seek_request = true;
 		seek_target_secs = start_secs;
+		resume_position_secs = start_secs;
+		snprintf(resume_position_file, sizeof(resume_position_file), "%s", filepath);
+	} else {
+		resume_position_secs = -1.0;
+		resume_position_file[0] = '\0';
 	}
 	progress_current_secs = start_secs > 0 ? start_secs : 0;
 	progress_floor_secs = -1.0;
@@ -5730,6 +5761,11 @@ int audio_play_paused(const char *filepath, double start_secs) {
 	if (start_secs > 0) {
 		seek_request = true;
 		seek_target_secs = start_secs;
+		resume_position_secs = start_secs;
+		snprintf(resume_position_file, sizeof(resume_position_file), "%s", filepath);
+	} else {
+		resume_position_secs = -1.0;
+		resume_position_file[0] = '\0';
 	}
 	progress_current_secs = start_secs > 0 ? start_secs : 0;
 	progress_floor_secs = -1.0;
@@ -5953,6 +5989,8 @@ void audio_stop(void) {
 	seek_request = false;
 	seek_target_secs = -1.0;
 	track_completed = false; // deliberate stop is not a natural completion
+	resume_position_secs = -1.0;
+	resume_position_file[0] = '\0';
 	staged_xfade_path[0] = '\0';
 	staged_xfade_rg_q15 = 32768;
 	xfade_handoff_pending = false;
@@ -5960,6 +5998,21 @@ void audio_stop(void) {
 	pthread_cond_broadcast(&audio_cond);
 	pthread_mutex_unlock(&audio_mutex);
 	subsonicstream_cancel();
+}
+
+bool audio_take_resume_position(const char *filepath, double *position) {
+	pthread_mutex_lock(&audio_mutex);
+	bool have = resume_position_secs > 0.0 && resume_position_file[0];
+	if (have && filepath && strcmp(resume_position_file, filepath) != 0) {
+		have = false;
+	}
+	if (have && position) {
+		*position = resume_position_secs;
+	}
+	resume_position_secs = -1.0;
+	resume_position_file[0] = '\0';
+	pthread_mutex_unlock(&audio_mutex);
+	return have;
 }
 
 void audio_stop_and_wait(int timeout_ms) {

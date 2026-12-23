@@ -2168,6 +2168,20 @@ audio_status_t device_state_toggle_play_pause(void) {
 			double resume = -1.0;
 			if (interrupted_pos > 0 && strcmp(interrupted_file, current_metadata_file) == 0) {
 				resume = interrupted_pos;
+			} else {
+				double stopped_at = -1.0;
+				if (audio_take_resume_position(current_metadata_file, &stopped_at) && stopped_at > 0.0) {
+					resume = stopped_at;
+				}
+			}
+			if (resume > 0) {
+				// A prepare hook may say "not ready yet" and return without
+				// starting audio (a downloading cache track). Keep the position
+				// in the same note the storage-gone resume uses so the next Play
+				// after it arrives still starts here. load_and_play_at() clears
+				// the note as soon as the track really starts.
+				snprintf(interrupted_file, sizeof(interrupted_file), "%s", current_metadata_file);
+				interrupted_pos = resume;
 			}
 			load_and_play_at(current_metadata_file, resume);
 			return AUDIO_STATUS_PLAYING;
