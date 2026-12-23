@@ -23,6 +23,7 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/ampapi.h"
+#include "src/system/streaming/ampautoplay.h"
 #include "src/system/streaming/ampkeep.h"
 #include "src/system/streaming/ampitunes.h"
 #include "src/system/streaming/ampnative.h"
@@ -311,6 +312,7 @@ static void station_playback_begin(bool station) {
 	station_refill_failed_at = 0;
 	station_refill_started_at = 0;
 	station_refill_serial++;
+	ampautoplay_set_station(station && station_play_id[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -5286,5 +5288,6 @@ static void poll_cb(lv_timer_t *timer) {
 		}
 	}
 	radio_refill_tick();
+	ampautoplay_tick();
 	update_download_rings();
 }

@@ -37,6 +37,7 @@
 #include "src/system/remote/dlna.h"
 #include "src/system/remote/dlna_cast.h"
 #include "src/system/net/wifi.h"
+#include "src/system/streaming/ampautoplay.h"
 #include "src/system/streaming/ampkeep.h"
 #include "src/system/streaming/ampstream.h"
 #include "src/system/streaming/jellyfincache.h"
@@ -91,6 +92,8 @@ static int queue_sel_count;
 static lv_obj_t *queue_title;
 static lv_obj_t *queue_remove_btn;
 static lv_obj_t *queue_close_btn;
+static lv_obj_t *queue_autoplay_btn;
+static lv_obj_t *queue_autoplay_icon;
 
 // Moving a row: the grip at the right of each row is the handle, so a drag
 // anywhere else still scrolls the list.
@@ -107,6 +110,7 @@ static bool queue_drag_active;
 #define QUEUE_DRAG_ENGAGE_PX 6
 
 static void queue_selection_stop(void);
+static void queue_autoplay_sync(void);
 static void queue_rebuild(bool to_playing);
 static void queue_row_paint_mark(queue_row_t *row);
 
@@ -247,6 +251,7 @@ void trackmenu_notify_now_playing(void) {
 	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
 		queue_row_paint_mark(&queue_rows[i]);
 	}
+	queue_autoplay_sync();
 }
 
 // Points a pool row at queued track `index` and resolves its title on the spot;
@@ -382,8 +387,52 @@ static void queue_rebuild(bool to_playing) {
 	}
 }
 
+// Autoplay: the infinity toggle in the queue page's top-right corner, the
+// same place Apple puts it in Playing Next. It appears only for an on-demand
+// Apple Music queue and is painted in the accent colour while on.
+static void queue_autoplay_paint(void) {
+	if (!queue_autoplay_btn || !queue_autoplay_icon) {
+		return;
+	}
+	bool on = ampautoplay_enabled();
+	if (on) {
+		lv_color_t accent = theme()->accent;
+		lv_obj_set_style_bg_color(queue_autoplay_btn, accent, 0);
+		lv_obj_set_style_bg_opa(queue_autoplay_btn, LV_OPA_20, 0);
+		lv_obj_set_style_image_recolor(queue_autoplay_icon, accent, 0);
+		lv_obj_set_style_image_recolor_opa(queue_autoplay_icon, LV_OPA_COVER, 0);
+	} else {
+		lv_obj_set_style_bg_opa(queue_autoplay_btn, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_image_recolor(queue_autoplay_icon, theme()->text_secondary, 0);
+		lv_obj_set_style_image_recolor_opa(queue_autoplay_icon, LV_OPA_70, 0);
+	}
+}
+
+static void queue_autoplay_sync(void) {
+	if (!queue_autoplay_btn || !queue_title || !g_cfg) {
+		return;
+	}
+	bool available = ampautoplay_eligible();
+	bool show = available && !queue_selecting;
+	lv_obj_set_hidden(queue_autoplay_btn, !show);
+	if (show) {
+		queue_autoplay_paint();
+		lv_obj_move_foreground(queue_autoplay_btn);
+	}
+	settingsrow_title_corner_slots(queue_title, g_cfg, queue_selecting ? 2 : (available ? 1 : 0));
+}
+
+static void queue_autoplay_cb(lv_event_t *e) {
+	(void)e;
+	bool on = !ampautoplay_enabled();
+	ampautoplay_set_enabled(on);
+	queue_autoplay_paint();
+	toast_success(on ? "amp_autoplay_on" : "amp_autoplay_off");
+}
+
 static void queue_loaded_cb(lv_event_t *e) {
 	(void)e;
+	queue_autoplay_sync();
 	queue_rebuild(true);
 }
 
@@ -412,7 +461,7 @@ static void queue_selection_stop(void) {
 		lv_obj_set_hidden(queue_close_btn, true);
 	}
 	if (queue_title && g_cfg) {
-		settingsrow_title_corner_slots(queue_title, g_cfg, 0);
+		queue_autoplay_sync();
 	}
 	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
 		queue_row_paint_mark(&queue_rows[i]);
@@ -436,7 +485,7 @@ static void queue_selection_start(void) {
 		lv_obj_move_foreground(queue_close_btn);
 	}
 	if (queue_title && g_cfg) {
-		settingsrow_title_corner_slots(queue_title, g_cfg, 2);
+		queue_autoplay_sync();
 	}
 	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
 		queue_row_paint_mark(&queue_rows[i]);
@@ -741,6 +790,15 @@ static void build_queue_page(gui_config_t *cfg) {
 	// for the close should not pass over the destructive action on its way.
 	queue_remove_btn = queue_corner_button(cfg, &icon_list_x, queue_remove_cb, 1);
 	queue_close_btn = queue_corner_button(cfg, &icon_close, queue_close_cb, 0);
+
+	// Autoplay's infinity toggle sits in the free top-right corner, mirroring
+	// Apple Music's Playing Next screen. Selection temporarily borrows the
+	// corner for close and remove, so the sync above hides it then.
+	queue_autoplay_btn = queue_corner_button(cfg, &icon_infinity, queue_autoplay_cb, 0);
+	queue_autoplay_icon = lv_obj_get_child(queue_autoplay_btn, 0);
+	lv_obj_set_style_radius(queue_autoplay_btn, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_ext_click_area(queue_autoplay_btn, 6);
+	queue_autoplay_paint();
 
 	int content_top = settingsrow_content_top(cfg);
 	int width = cfg->screen_width - 2 * cfg->padding;

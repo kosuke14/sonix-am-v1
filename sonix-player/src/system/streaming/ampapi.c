@@ -1506,6 +1506,113 @@ int ampapi_station_tracks(const char *dev_token, const char *music_user_token,
 	return count;
 }
 
+int ampapi_autoplay_seed(const char *dev_token, const char *music_user_token,
+						 const char *const *seed_song_ids, int seed_count, int limit,
+						 char *station_id, size_t station_id_size, ampapi_song_t *out,
+						 int max, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (station_id && station_id_size) {
+		station_id[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max <= 0 || !seed_song_ids || seed_count <= 0 || seed_count > 8) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	for (int i = 0; i < seed_count; i++) {
+		if (!seed_song_ids[i] || !digits_only(seed_song_ids[i])) {
+			snprintf(error, error_size, "ampapi_bad_args");
+			return -1;
+		}
+	}
+	int lim = limit <= 0 ? 10 : (limit > 10 ? 10 : limit);
+	if (lim > max) {
+		lim = max;
+	}
+	char body[768];
+	size_t used = 0;
+	int wrote = snprintf(body, sizeof(body), "{\"data\":[");
+	if (wrote < 0 || (size_t)wrote >= sizeof(body)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	used = (size_t)wrote;
+	for (int i = 0; i < seed_count; i++) {
+		wrote = snprintf(body + used, sizeof(body) - used,
+						 "%s{\"id\":\"%.100s\",\"type\":\"songs\"}", i ? "," : "",
+						 seed_song_ids[i]);
+		if (wrote < 0 || (size_t)wrote >= sizeof(body) - used) {
+			snprintf(error, error_size, "ampapi_bad_args");
+			return -1;
+		}
+		used += (size_t)wrote;
+	}
+	wrote = snprintf(body + used, sizeof(body) - used, "]}");
+	if (wrote < 0 || (size_t)wrote >= sizeof(body) - used) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[512];
+	snprintf(url, sizeof(url),
+			 "%s/v1/me/stations/continuous?with=tracks&limit[results:tracks]=%d&l=%s",
+			 api_base, lim, ampapi_language());
+	char *resp = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!ampapi_request(url, headers, "POST", body, "application/json", &resp, &len, &status,
+						error, error_size)) {
+		free(resp);
+		return -1;
+	}
+	if (status != 200) {
+		snprintf(error, error_size, "ampapi_http_%d", status);
+		free(resp);
+		return -2;
+	}
+	json_doc_t doc;
+	if (!json_parse(resp, &doc)) {
+		free(resp);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return -2;
+	}
+	int root = json_root(&doc);
+	int results = json_get(&doc, root, "results");
+	if (results < 0) {
+		json_free(&doc);
+		free(resp);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return -2;
+	}
+	if (station_id && station_id_size) {
+		int station = json_get(&doc, results, "station");
+		int id_tok = station >= 0 ? json_get(&doc, station, "id") : -1;
+		char sid[128] = "";
+		if (id_tok >= 0 && json_str_exact(&doc, id_tok, sid, sizeof(sid)) && safe_id(sid)) {
+			snprintf(station_id, station_id_size, "%s", sid);
+		}
+	}
+	int tracks = json_get(&doc, results, "tracks");
+	int total = tracks >= 0 ? json_len(&doc, tracks) : 0;
+	int count = 0;
+	for (int i = 0; i < total && count < max; i++) {
+		int item = json_at(&doc, tracks, i);
+		if (item < 0) {
+			continue;
+		}
+		fill_song(&doc, item, &out[count]);
+		if (out[count].play_id[0] || out[count].id[0]) {
+			count++;
+		}
+	}
+	json_free(&doc);
+	free(resp);
+	return count;
+}
+
 static bool ampapi_resolve_library_play_id(const char *dev_token, const char *music_user_token,
 										   const char *library_id, char *out, size_t out_size,
 										   char *error, size_t error_size) {

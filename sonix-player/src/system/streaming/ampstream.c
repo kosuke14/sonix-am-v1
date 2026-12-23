@@ -2217,6 +2217,23 @@ bool ampstream_append(const ampapi_song_t *tracks, int count, char paths[][AMP_P
 	return out > 0;
 }
 
+bool ampstream_queue_has_play_id(const char *play_id) {
+	if (!play_id || !play_id[0]) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	bool found = false;
+	for (int i = 0; queue && i < queue_count; i++) {
+		const char *queued = song_play_id(&queue[i].song);
+		if (queued && strcmp(queued, play_id) == 0) {
+			found = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return found;
+}
+
 bool ampstream_forget(const char *path) {
 	if (!path || !path[0]) {
 		return false;

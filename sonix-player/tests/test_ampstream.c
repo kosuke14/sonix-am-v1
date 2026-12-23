@@ -713,6 +713,10 @@ int main(void) {
 	assert(strcmp(md.artist, "Second Artist") == 0);
 	assert(strcmp(md.album, "Second Album") == 0);
 	assert(md.has_tags);
+	assert(ampstream_queue_has_play_id("4401234567"));
+	assert(ampstream_queue_has_play_id("8800000002"));
+	assert(!ampstream_queue_has_play_id("9900000001"));
+	assert(!ampstream_queue_has_play_id(NULL));
 
 	// ---- the pipeline: the whole producer, end to end ----
 	assert(ampstream_start_state(NULL) == AMPSTREAM_START_FAILED);
@@ -849,6 +853,8 @@ int main(void) {
 	assert(appended == 2 && ampstream_generation() == gen);
 	assert(ampstream_owns(appended_paths[0]));
 	assert(strcmp(appended_paths[0], g_paths[0]) != 0);
+	assert(ampstream_queue_has_play_id("9900000001"));
+	assert(ampstream_queue_has_play_id("9900000002"));
 	song_metadata_t rad_md;
 	assert(ampstream_metadata(appended_paths[0], &rad_md));
 	assert(strcmp(rad_md.title, "Radio One") == 0);
@@ -857,6 +863,8 @@ int main(void) {
 	assert(strcmp(rad_md.title, "Test Song") == 0);
 	// A played entry can be forgotten without disturbing the appended one.
 	assert(ampstream_forget(g_paths[0]));
+	assert(!ampstream_queue_has_play_id("4401234567"));
+	assert(ampstream_queue_has_play_id("9900000001"));
 	assert(ampstream_metadata(g_paths[0], &rad_md));
 	assert(!rad_md.title[0]);
 	assert(ampstream_metadata(appended_paths[1], &rad_md));

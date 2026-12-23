@@ -34,6 +34,9 @@ bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char pat
 // currently playing lease and every queued path keep naming the same songs.
 bool ampstream_append(const ampapi_song_t *tracks, int count, char paths[][AMP_PATH_MAX],
 					  const char **pointers, int *queued, char *error, size_t size);
+// Whether any queued track carries this catalog play id. Autoplay uses it to
+// keep a refill from queuing a song that is already lined up.
+bool ampstream_queue_has_play_id(const char *play_id);
 // Drops a played entry from the id table (its bridge lease, if any, stays).
 bool ampstream_forget(const char *path);
 unsigned ampstream_generation(void);

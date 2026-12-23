@@ -192,6 +192,16 @@ static const char *STATION_TRACKS_JSON =
 	"{\"data\":[{\"id\":\"777\",\"type\":\"songs\",\"attributes\":"
 	"{\"name\":\"Station Song\",\"artistName\":\"Station Artist\",\"playParams\":{\"id\":\"777\",\"kind\":\"song\"}}}]}";
 
+static const char *AUTOPLAY_SEED_JSON =
+	"{\"results\":{\"station\":{\"id\":\"ra.cp-144001611\",\"type\":\"stations\"},"
+	"\"tracks\":["
+	"{\"id\":\"901\",\"type\":\"songs\",\"attributes\":{\"name\":\"Similar One\","
+	"\"artistName\":\"Artist One\",\"albumName\":\"Album One\",\"durationInMillis\":180000,"
+	"\"artwork\":{\"url\":\"https://is1.example/{w}x{h}bb.jpg\"},"
+	"\"playParams\":{\"id\":\"901\",\"kind\":\"song\"}}},"
+	"{\"id\":\"902\",\"type\":\"songs\",\"attributes\":{\"name\":\"Similar Two\","
+	"\"artistName\":\"Artist Two\",\"playParams\":{\"id\":\"902\",\"kind\":\"song\"}}}]}}";
+
 static const char *ENHANCED_SONG_JSON =
 	"{\"data\":[{\"id\":\"144001611\",\"type\":\"songs\",\"attributes\":{"
 	"\"name\":\"Tada Kimi ni Hare\",\"artistName\":\"Yorushika\","
@@ -274,16 +284,18 @@ static void *http_serve(void *arg) {
 				}
 			}
 		}
+		char request_line[300];
+		char *line_end = strstr(req, "\r\n");
+		size_t line_len = line_end ? (size_t)(line_end - req) : strlen(req);
+		if (line_len >= sizeof(request_line)) {
+			line_len = sizeof(request_line) - 1;
+		}
+		memcpy(request_line, req, line_len);
+		request_line[line_len] = '\0';
 		pthread_mutex_lock(&last_lock);
 		snprintf(g_last_req, sizeof(g_last_req), "%s", req);
+		snprintf(g_last_path, sizeof(g_last_path), "%s", request_line);
 		g_hits++;
-		pthread_mutex_unlock(&last_lock);
-		char *line_end = strstr(req, "\r\n");
-		if (line_end) {
-			*line_end = '\0';
-		}
-		pthread_mutex_lock(&last_lock);
-		snprintf(g_last_path, sizeof(g_last_path), "%.280s", req);
 		int hits = g_hits;
 		pthread_mutex_unlock(&last_lock);
 		(void)hits;
@@ -351,6 +363,13 @@ static void *http_serve(void *arg) {
 				body = BAD_TEXT;
 			} else {
 				body = STATION_TRACKS_JSON;
+			}
+		} else if (strstr(req, "POST /v1/me/stations/continuous?")) {
+			if (strstr(req, "\"id\":\"000\"")) {
+				status = 400;
+				body = BAD_TEXT;
+			} else {
+				body = AUTOPLAY_SEED_JSON;
 			}
 		} else if (strstr(req, "/v1/me/library/songs/i.lib1") && !strstr(req, "/tracks")) {
 			body = LIBRARY_SONG_RESOLVED_JSON;
@@ -808,6 +827,52 @@ int main(void) {
 	CHECK(count == 1);
 	last_path(path, sizeof(path));
 	CHECK(strstr(path, "/v1/me/stations/next-tracks/ra.test?limit=10") != NULL);
+
+	// --- Autoplay continuous station seed (POST + JSON body) --------------
+	ampapi_song_t autoplay_songs[10];
+	memset(autoplay_songs, 0, sizeof(autoplay_songs));
+	const char *seed_ids[] = {"144001611", "555555"};
+	char autoplay_station[128] = "";
+	count = ampapi_autoplay_seed(dev, user, seed_ids, 2, 20, autoplay_station,
+								 sizeof(autoplay_station), autoplay_songs, 10, error,
+								 sizeof(error));
+	CHECK(count == 2);
+	CHECK(strcmp(autoplay_station, "ra.cp-144001611") == 0);
+	if (count == 2) {
+		CHECK(strcmp(autoplay_songs[0].id, "901") == 0);
+		CHECK(strcmp(autoplay_songs[0].play_id, "901") == 0);
+		CHECK(strcmp(autoplay_songs[0].title, "Similar One") == 0);
+		CHECK(strcmp(autoplay_songs[0].artist, "Artist One") == 0);
+		CHECK(autoplay_songs[0].duration_ms == 180000);
+		CHECK(strcmp(autoplay_songs[1].play_id, "902") == 0);
+	}
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/me/stations/continuous?with=tracks&limit[results:tracks]=10") != NULL);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "POST /v1/me/stations/continuous?") != NULL);
+	CHECK(strstr(req, "Content-Type: application/json") != NULL);
+	CHECK(strstr(req, "{\"data\":[{\"id\":\"144001611\",\"type\":\"songs\"},"
+					  "{\"id\":\"555555\",\"type\":\"songs\"}]}") != NULL);
+	CHECK(strstr(req, "Authorization: Bearer dev-token-1") != NULL);
+	// The station id is optional when only the tracks are wanted.
+	CHECK(ampapi_autoplay_seed(dev, user, seed_ids, 1, 0, NULL, 0, autoplay_songs, 10,
+							   error, sizeof(error)) == 2);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "limit[results:tracks]=10") != NULL);
+	// Bad seeds are refused before any request.
+	CHECK(ampapi_autoplay_seed(dev, user, NULL, 0, 10, NULL, 0, autoplay_songs, 10,
+							   error, sizeof(error)) == -1);
+	CHECK(strcmp(error, "ampapi_bad_args") == 0);
+	const char *bad_seeds[] = {"not-an-id"};
+	CHECK(ampapi_autoplay_seed(dev, user, bad_seeds, 1, 10, NULL, 0, autoplay_songs, 10,
+							   error, sizeof(error)) == -1);
+	CHECK(strcmp(error, "ampapi_bad_args") == 0);
+	// Apple rejecting the seed is an API error with the status in the message.
+	const char *fail_seeds[] = {"000"};
+	count = ampapi_autoplay_seed(dev, user, fail_seeds, 1, 10, NULL, 0, autoplay_songs, 10,
+								 error, sizeof(error));
+	CHECK(count == -2);
+	CHECK(strcmp(error, "ampapi_http_400") == 0);
 
 	// --- library play_id and Android app tabs -----------------------------
 	// Library resources carry playParams.catalogId for webPlayback.

@@ -610,6 +610,31 @@ $(BUILD)/test_ampstream: $(AMPS_SRC) $(ROOT)/src/system/streaming/ampstream.h \
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPS_SRC) $(LDFLAGS) $(LDLIBS)
 
+# Autoplay: continuous-station seed, next-tracks refill, duplicate filtering
+# and the off/station/repeat gates, with the real queue and ampapi client
+# against a local fake account server.
+AMPAUTOPLAY_SRC = test_ampautoplay.c \
+           $(ROOT)/src/system/streaming/ampautoplay.c \
+           $(ROOT)/src/system/streaming/ampapi.c \
+           $(ROOT)/src/system/streaming/ampstream.c \
+           $(ROOT)/src/system/streaming/amphls.c $(ROOT)/src/system/streaming/ampfp4.c \
+           $(ROOT)/src/system/streaming/streambridge.c $(ROOT)/src/system/decode/growfile.c \
+           $(ROOT)/src/system/image/tinfl.c \
+           $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
+           $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
+           $(ROOT)/src/system/core/lang.c \
+           $(ROOT)/src/system/playback/playlist.c \
+           $(FAIRPLAY_SRC)
+.PHONY: ampautoplay
+ampautoplay: $(BUILD)/test_ampautoplay
+	$(BUILD)/test_ampautoplay
+
+$(BUILD)/test_ampautoplay: $(AMPAUTOPLAY_SRC) $(ROOT)/src/system/streaming/ampautoplay.h \
+                           $(ROOT)/src/system/streaming/ampstream.h \
+                           $(ROOT)/src/system/streaming/ampapi.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPAUTOPLAY_SRC) $(LDFLAGS) $(LDLIBS)
+
 # Native transfer session against real TCP sockets and a temporary card. Use
 # an OS-assigned test port rather than the firmware's fixed port.
 WIFITRANSFER_SRC = test_wifitransfer_server.c $(ROOT)/src/system/net/wifitransfer.c \

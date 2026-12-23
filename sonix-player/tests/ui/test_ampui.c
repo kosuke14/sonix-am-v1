@@ -191,6 +191,8 @@ void device_state_play_list(const char *const *list, int count, int start_index)
 /* ---- the streaming backends under the page -------------------------------- */
 
 bool ampstream_owns(const char *path) { return path && strncmp(path, "amp://", 6) == 0; }
+void ampautoplay_set_station(bool station) { (void)station; }
+void ampautoplay_tick(void) {}
 bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char paths[][AMP_PATH_MAX],
 					 const char **pointers, int *queued, int *selected, char *error, size_t size) {
 	(void)tracks; (void)count; (void)start; (void)paths; (void)pointers; (void)queued;

@@ -238,6 +238,17 @@ int ampapi_station_tracks(const char *dev_token, const char *music_user_token,
 						  const char *station_id, ampapi_song_t *out, int max,
 						  char *error, size_t error_size);
 
+// Autoplay: create a continuous station from one or more catalog song IDs
+// (POST /v1/me/stations/continuous?with=tracks). `seed_song_ids` are catalog
+// Adam IDs; the first becomes the station's anchor. Returns the initial
+// similar tracks in `out` and the station id for later `ampapi_station_tracks`
+// refills. Same return contract as the search: count, -1 transport/args, -2
+// API error. `station_id` may be NULL when only the tracks are wanted.
+int ampapi_autoplay_seed(const char *dev_token, const char *music_user_token,
+						 const char *const *seed_song_ids, int seed_count, int limit,
+						 char *station_id, size_t station_id_size, ampapi_song_t *out,
+						 int max, char *error, size_t error_size);
+
 // The Apple Music lyrics of one catalog song, as the TTML document the
 // catalog serves. `*ttml` is malloc'd and owned by the caller; the return is
 // 0 on success, -1 on transport failure and -2 on an API error or a song
