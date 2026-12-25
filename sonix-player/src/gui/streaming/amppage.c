@@ -5274,8 +5274,26 @@ static void poll_cb(lv_timer_t *timer) {
 			if (why_tr && why_tr != why) {
 				why = why_tr;
 			}
-			char detail[96];
-			snprintf(detail, sizeof(detail), tr("stream_error_detail"), why);
+			// Keep the notice inside the 240x320 confirmation card, and cut on
+			// a UTF-8 boundary: a localized HTTP error is often longer than
+			// the card can show in full.
+			char why_short[64];
+			size_t why_len = strlen(why);
+			size_t cut = why_len > 56 ? 56 : why_len;
+			if (why_len > 56) {
+				while (cut > 0 && ((unsigned char)why[cut] & 0xC0) == 0x80) {
+					cut--;
+				}
+			}
+			memcpy(why_short, why, cut);
+			size_t at = cut;
+			if (why_len > 56) {
+				memcpy(why_short + at, "...", 3);
+				at += 3;
+			}
+			why_short[at] = '\0';
+			char detail[112];
+			snprintf(detail, sizeof(detail), tr("stream_error_detail"), why_short);
 			char message[256];
 			snprintf(message, sizeof(message), "%s\n\n%s", tr("stream_stopped_note"), detail);
 			confirm_notice("stream_stopped_title", message);

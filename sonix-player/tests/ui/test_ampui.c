@@ -1538,6 +1538,55 @@ static void test_stream_stopped_notice(void) {
 	assert(strstr(last_confirm_message, tr("stream_stopped_note")) != NULL);
 	confirm_up = false;
 
+	// A long localized error must be cut on a character boundary rather than
+	// leaving half a UTF-8 sequence in the notice.
+	char long_error[160];
+	long_error[0] = '\0';
+	for (int i = 0; i < 28; i++) {
+		strcat(long_error, "あ"); // 84 bytes, well past the notice's budget
+	}
+	snprintf(test_amp_error_text, sizeof(test_amp_error_text), "%s", long_error);
+	test_amp_error_pending = true;
+	last_confirm_title[0] = '\0';
+	last_confirm_message[0] = '\0';
+	for (int i = 0; i < 40 && !confirm_up; i++) {
+		usleep(20000);
+		lv_tick_inc(500);
+		lv_timer_handler();
+	}
+	assert(confirm_up);
+	const unsigned char *p = (const unsigned char *)last_confirm_message;
+	bool valid_utf8 = true;
+	while (*p) {
+		size_t need = 0;
+		if (*p < 0x80) {
+			need = 1;
+		} else if ((*p & 0xE0) == 0xC0) {
+			need = 2;
+		} else if ((*p & 0xF0) == 0xE0) {
+			need = 3;
+		} else if ((*p & 0xF8) == 0xF0) {
+			need = 4;
+		} else {
+			valid_utf8 = false;
+			break;
+		}
+		for (size_t i = 1; i < need; i++) {
+			if ((p[i] & 0xC0) != 0x80) {
+				valid_utf8 = false;
+				break;
+			}
+		}
+		if (!valid_utf8) {
+			break;
+		}
+		p += need;
+	}
+	assert(valid_utf8);
+	assert(strstr(last_confirm_message, "...") != NULL);
+	assert(strstr(last_confirm_message, tr("stream_stopped_note")) != NULL);
+	confirm_up = false;
+
 	// A prefetch warning that left playback going stays a toast, not a modal.
 	test_audio_status = AUDIO_STATUS_PLAYING;
 	int toasts_before = toast_error_calls;

@@ -94,6 +94,8 @@ static lv_obj_t *queue_remove_btn;
 static lv_obj_t *queue_close_btn;
 static lv_obj_t *queue_autoplay_btn;
 static lv_obj_t *queue_autoplay_icon;
+static lv_timer_t *queue_revision_timer;
+static unsigned queue_seen_revision;
 
 // Moving a row: the grip at the right of each row is the handle, so a drag
 // anywhere else still scrolls the list.
@@ -345,6 +347,7 @@ static void queue_scroll_cb(lv_event_t *e) {
 static void queue_rebuild(bool to_playing) {
 	// The whole queue, from its first track: the ones already played are part
 	// of it and are how the album being listened to can be seen at all.
+	queue_seen_revision = playlist_revision();
 	queue_total = playlist_count();
 	if (queue_total < 0) {
 		queue_total = 0;
@@ -430,15 +433,35 @@ static void queue_autoplay_cb(lv_event_t *e) {
 	toast_success(on ? "amp_autoplay_on" : "amp_autoplay_off");
 }
 
+static void queue_revision_timer_cb(lv_timer_t *timer) {
+	(void)timer;
+	if (queue_selecting || queue_drag_active) {
+		return; // let the selection or drag finish before rebuilding under it
+	}
+	if (playlist_revision() == queue_seen_revision) {
+		return;
+	}
+	// Autoplay and station refills append to the queue from a worker; adding
+	// "add to queue" does too. Keep an open queue page in step with them.
+	queue_rebuild(false);
+}
+
 static void queue_loaded_cb(lv_event_t *e) {
 	(void)e;
 	queue_autoplay_sync();
 	queue_rebuild(true);
+	if (!queue_revision_timer) {
+		queue_revision_timer = lv_timer_create(queue_revision_timer_cb, 500, NULL);
+	}
 }
 
 static void queue_unloaded_cb(lv_event_t *e) {
 	(void)e;
 	queue_selection_stop();
+	if (queue_revision_timer) {
+		lv_timer_delete(queue_revision_timer);
+		queue_revision_timer = NULL;
+	}
 	if (queue_drop_line) {
 		lv_obj_set_hidden(queue_drop_line, true);
 	}
