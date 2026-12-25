@@ -428,8 +428,10 @@ void set_dac_filter(int filter) {
 
 int get_dac_filter(void) { return current_filter < 0 ? 0 : current_filter; }
 
-// The DAC's Dynamic Range Enhancement, the ALSA "DRE_EN" switch the stock
-// player writes (decompile FUN_00482120). Cached for the same reason as the
+// The DAC's Dynamic Range Enhancement, the ALSA "DRE_EN" switch. The stock
+// player writes it on (decompile FUN_00482120), but its gain switching adds
+// audible low-level distortion (the CS43198 "Cirrus hump"), so this player
+// keeps it off unless the user turns it on. Cached for the same reason as the
 // filter and the output route: never poke the codec idly mid-stream.
 static int current_dre = -1;
 
@@ -452,7 +454,7 @@ int get_dac_dre(void) {
 	if (alsa_board_is_cs43131()) {
 		return 0;
 	}
-	return current_dre < 0 ? 1 : current_dre;
+	return current_dre < 0 ? 0 : current_dre;
 }
 
 // The DAC's non-oversampling mode, the ALSA "NOS_EN" switch the stock player

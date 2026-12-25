@@ -43,7 +43,7 @@ void set_dac_filter(int filter);
 int get_dac_filter(void);
 
 // The DAC's Dynamic Range Enhancement ("DRE_EN", 0/1). Written only when it
-// changes; the stock player has it on.
+// changes; off by default because of the CS43198's low-level distortion.
 void set_dac_dre(int enabled);
 int get_dac_dre(void);
 

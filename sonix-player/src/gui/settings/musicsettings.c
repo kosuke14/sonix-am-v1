@@ -3105,9 +3105,12 @@ void musicsettings_init(gui_config_t *cfg) {
 	build_filter_page(cfg);
 	musicsettings_section_row(container, "musicsettings_filters", dacfilter_screen, &icon_audio_waveform);
 
-	// Non-oversampling off and dynamic-range enhancement on by default, like the
-	// stock player. The R1's CS43131 driver has neither: no rows there, and
-	// alsa-controls.c keeps both off.
+	// Non-oversampling off and dynamic-range enhancement off by default. DRE
+	// is the stock default, but its low-level gain switching is audible as the
+	// CS43198 "Cirrus hump" distortion -- most noticeable on wired output at
+	// low volume and on quiet passages. It stays available as an explicit
+	// toggle for anyone who prefers the extra dynamic range. The R1's CS43131
+	// driver has neither: no rows there, and alsa-controls.c keeps both off.
 	if (!alsa_board_is_cs43131()) {
 		lv_obj_t *nos_row = settingsrow_toggle(container, "musicsettings_nos", &nos_switch, nos_toggle_cb);
 		settingsrow_add_accent_icon(nos_row, &icon_nos);
@@ -3117,7 +3120,7 @@ void musicsettings_init(gui_config_t *cfg) {
 
 		lv_obj_t *dre_row = settingsrow_toggle(container, "musicsettings_dac_dre", &dre_switch, dre_toggle_cb);
 		settingsrow_add_accent_icon(dre_row, &icon_replaygain_quick);
-		if (config_get_int("audio", "dac_dre", 1)) {
+		if (config_get_int("audio", "dac_dre", 0)) {
 			lv_obj_add_state(dre_switch, LV_STATE_CHECKED);
 		}
 	}
@@ -3133,7 +3136,7 @@ void musicsettings_init(gui_config_t *cfg) {
 	fade_apply_setting();
 
 	set_dac_filter((int)config_get_int("audio", "dac_filter", 0));
-	set_dac_dre((int)config_get_int("audio", "dac_dre", 1));
+	set_dac_dre((int)config_get_int("audio", "dac_dre", 0));
 	set_dac_nos((int)config_get_int("audio", "dac_nos", 0));
 	set_high_gain((int)config_get_int("audio", "high_gain", 0));
 
