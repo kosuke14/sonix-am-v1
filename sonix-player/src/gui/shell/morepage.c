@@ -40,10 +40,15 @@ static gui_config_t *more_cfg;
 // only rebuilds it when the home-screen choice has changed since it was built.
 static bool more_audiobooks_shown;
 
+static void more_switch_cb(lv_event_t *e) {
+	lv_obj_t *target = lv_event_get_user_data(e);
+	gridpage_transition_open(lv_event_get_current_target(e), target);
+}
+
 static void more_action_cb(lv_event_t *e) {
 	void (*action)(void) = (void (*)(void))lv_event_get_user_data(e);
 	if (action) {
-		action();
+		gridpage_transition_action(lv_event_get_current_target(e), action);
 	}
 }
 
@@ -107,7 +112,7 @@ static bool more_tokyo_icon(const char *label, const lv_image_dsc_t **icon, them
 }
 
 static void more_list_add_entry(const grid_entry_t *entry) {
-	lv_event_cb_t callback = entry->target ? switch_screen_cb : more_action_cb;
+	lv_event_cb_t callback = entry->target ? more_switch_cb : more_action_cb;
 	void *user_data = entry->target ? (void *)*entry->target : (void *)entry->action;
 	lv_obj_t *row = settingsrow_add(more_list, entry->label, NULL, callback, user_data);
 	const lv_image_dsc_t *icon = NULL;

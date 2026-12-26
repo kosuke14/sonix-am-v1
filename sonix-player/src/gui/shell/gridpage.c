@@ -2,6 +2,7 @@
 
 #include "lvgl/lvgl.h"
 
+#include <stdint.h>
 #include <string.h>
 
 #include "src/gui/nowplaying/coverflow.h"
@@ -49,6 +50,309 @@ static bool theme_refresh_registered;
 static void gridpage_apply_theme_page(gridpage_theme_page_t *page);
 static gridpage_theme_page_t *gridpage_theme_page_for(lv_obj_t *grid);
 
+// ---------------------------------------------------------------------------
+// Tiled-page transition
+//
+// Tapping a tile grows a rounded card from that tile's own bounds to the whole
+// panel, then loads the destination underneath it and lets the card fade away.
+// It is a container transform, built from one LVGL object and one progress
+// animation so the low-spec V1 never takes a screen snapshot or scales a
+// full-screen image:
+//
+//  * easeOutQuart over 300 ms for the growth, so the motion lands softly;
+//  * a 100 ms fade once the destination is active, so nothing pops;
+//  * one rounded rectangle is the only extra object, and no pixel buffers are
+//    allocated.
+//
+// The overlay swallows input while it is up, so a double tap cannot start a
+// second transition or press the page underneath. A tile that shows a popup
+// instead of opening a page (no card inserted, say) leaves the active screen
+// unchanged; the overlay is dropped immediately and the popup stands alone.
+// ---------------------------------------------------------------------------
+
+#define TRANSITION_PROGRESS_MAX 1024
+#define TRANSITION_EXPAND_MS 300
+#define TRANSITION_FADE_MS 100
+
+static bool transition_instant;
+static lv_obj_t *transition_overlay;
+static lv_obj_t *transition_target;
+static void (*transition_action)(void);
+static lv_area_t transition_from;
+static lv_area_t transition_to;
+static int transition_from_radius;
+static lv_color_t transition_from_color;
+static lv_color_t transition_to_color;
+
+static bool transition_tap_blocked(void) {
+	return player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active();
+}
+
+bool gridpage_transition_active(void) { return transition_overlay != NULL; }
+
+// Headless UI suites call this so a synthetic click lands on its destination
+// synchronously, the way switch_screen() always has in those tests.
+void gridpage_transition_set_instant(bool instant) { transition_instant = instant; }
+
+// easeOutQuart: 1 - (1 - t)^4, in fixed point matching LVGL's 0..1024 path
+// resolution. Avoiding floats keeps the animation cheap on the V1's CPU.
+static int32_t transition_path_ease_out_quart(const lv_anim_t *a) {
+	if (a->duration <= 0) {
+		return TRANSITION_PROGRESS_MAX;
+	}
+	int32_t t = lv_map(a->act_time, 0, a->duration, 0, TRANSITION_PROGRESS_MAX);
+	if (t <= 0) {
+		return 0;
+	}
+	if (t >= TRANSITION_PROGRESS_MAX) {
+		return TRANSITION_PROGRESS_MAX;
+	}
+	uint64_t inv = (uint64_t)(TRANSITION_PROGRESS_MAX - t);
+	uint64_t inv2 = inv * inv;
+	uint64_t inv4 = inv2 * inv2;
+	const uint64_t total = (uint64_t)1 << 40; // 1024^4
+	return (int32_t)((total - inv4) >> 30);
+}
+
+static void transition_apply(int32_t value) {
+	if (!transition_overlay) {
+		return;
+	}
+	if (value < 0) {
+		value = 0;
+	} else if (value > TRANSITION_PROGRESS_MAX) {
+		value = TRANSITION_PROGRESS_MAX;
+	}
+
+	int32_t from_w = lv_area_get_width(&transition_from);
+	int32_t from_h = lv_area_get_height(&transition_from);
+	int32_t to_w = lv_area_get_width(&transition_to);
+	int32_t to_h = lv_area_get_height(&transition_to);
+	int32_t x = transition_from.x1 + (transition_to.x1 - transition_from.x1) * value / TRANSITION_PROGRESS_MAX;
+	int32_t y = transition_from.y1 + (transition_to.y1 - transition_from.y1) * value / TRANSITION_PROGRESS_MAX;
+	int32_t w = from_w + (to_w - from_w) * value / TRANSITION_PROGRESS_MAX;
+	int32_t h = from_h + (to_h - from_h) * value / TRANSITION_PROGRESS_MAX;
+	int32_t radius = transition_from_radius - transition_from_radius * value / TRANSITION_PROGRESS_MAX;
+	uint8_t mix = (uint8_t)((value * 255 + TRANSITION_PROGRESS_MAX / 2) / TRANSITION_PROGRESS_MAX);
+	lv_color_t color = lv_color_mix(transition_to_color, transition_from_color, mix);
+	// Fade in over the course of the expansion instead of popping a flat card
+	// over the tile glyph on the first frame; 0 at the start, 255 at the end.
+	uint32_t squared = (uint32_t)value * (uint32_t)value;
+	lv_opa_t opa = (lv_opa_t)((squared * 255u) / ((uint32_t)TRANSITION_PROGRESS_MAX * TRANSITION_PROGRESS_MAX));
+
+	lv_obj_set_pos(transition_overlay, x, y);
+	lv_obj_set_size(transition_overlay, LV_MAX(1, w), LV_MAX(1, h));
+	lv_obj_set_style_radius(transition_overlay, radius, 0);
+	lv_obj_set_style_bg_color(transition_overlay, color, 0);
+	lv_obj_set_style_opa(transition_overlay, opa, 0);
+}
+
+static void transition_expand_exec_cb(void *var, int32_t value) {
+	if (var != transition_overlay) {
+		return;
+	}
+	transition_apply(value);
+}
+
+static void transition_fade_exec_cb(void *var, int32_t value) {
+	if (var != transition_overlay) {
+		return;
+	}
+	lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
+}
+
+static void transition_swallow_cb(lv_event_t *e) { (void)e; }
+
+static void transition_destroy(void) {
+	transition_target = NULL;
+	transition_action = NULL;
+	lv_obj_t *overlay = transition_overlay;
+	transition_overlay = NULL;
+	if (overlay) {
+		lv_obj_delete(overlay);
+	}
+}
+
+static void transition_fade_done_cb(lv_anim_t *a) {
+	lv_obj_t *overlay = (lv_obj_t *)a->var;
+	if (overlay == transition_overlay) {
+		transition_overlay = NULL;
+		lv_obj_delete(overlay);
+	}
+}
+
+static void transition_expand_done_cb(lv_anim_t *a) {
+	(void)a;
+	lv_obj_t *overlay = transition_overlay;
+	if (!overlay) {
+		return;
+	}
+
+	lv_obj_t *old_screen = lv_screen_active();
+	lv_obj_t *target = transition_target;
+	void (*action)(void) = transition_action;
+	transition_target = NULL;
+	transition_action = NULL;
+
+	if (target) {
+		switch_screen(target);
+	} else if (action) {
+		action();
+	}
+
+	if (transition_overlay != overlay) {
+		return;
+	}
+	if (lv_screen_active() == old_screen) {
+		// The action put up a notice rather than a page. Drop the veil at once
+		// so the notice is not sitting on a blank full-screen card.
+		transition_destroy();
+		return;
+	}
+
+	lv_display_t *disp = lv_display_get_default();
+	int32_t screen_w = disp ? lv_display_get_horizontal_resolution(disp) : lv_obj_get_width(old_screen);
+	int32_t screen_h = disp ? lv_display_get_vertical_resolution(disp) : lv_obj_get_height(old_screen);
+	if (screen_w > 0 && screen_h > 0) {
+		lv_obj_set_pos(overlay, 0, 0);
+		lv_obj_set_size(overlay, screen_w, screen_h);
+	}
+	lv_obj_set_style_radius(overlay, 0, 0);
+	lv_obj_set_style_bg_color(overlay, theme()->screen_bg, 0);
+	lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);
+	lv_obj_move_foreground(overlay);
+
+	lv_anim_t fade;
+	lv_anim_init(&fade);
+	lv_anim_set_var(&fade, overlay);
+	lv_anim_set_exec_cb(&fade, transition_fade_exec_cb);
+	lv_anim_set_values(&fade, LV_OPA_COVER, LV_OPA_TRANSP);
+	lv_anim_set_duration(&fade, TRANSITION_FADE_MS);
+	lv_anim_set_path_cb(&fade, lv_anim_path_ease_out);
+	lv_anim_set_completed_cb(&fade, transition_fade_done_cb);
+	lv_anim_start(&fade);
+}
+
+static void transition_start(lv_obj_t *origin, lv_obj_t *target, void (*action)(void)) {
+	if (transition_tap_blocked() || transition_overlay) {
+		return;
+	}
+	if (!target && !action) {
+		return;
+	}
+	if (transition_instant) {
+		if (target) {
+			switch_screen(target);
+		} else {
+			action();
+		}
+		return;
+	}
+
+	lv_display_t *disp = lv_display_get_default();
+	int32_t screen_w = disp ? lv_display_get_horizontal_resolution(disp) : 0;
+	int32_t screen_h = disp ? lv_display_get_vertical_resolution(disp) : 0;
+	if (screen_w <= 0 || screen_h <= 0 || !origin) {
+		if (target) {
+			switch_screen(target);
+		} else {
+			action();
+		}
+		return;
+	}
+
+	lv_area_t area;
+	lv_obj_get_coords(origin, &area);
+	int32_t x1 = LV_MAX(0, area.x1);
+	int32_t y1 = LV_MAX(0, area.y1);
+	int32_t x2 = LV_MIN(screen_w - 1, area.x2);
+	int32_t y2 = LV_MIN(screen_h - 1, area.y2);
+	// Start from the button's visible part: a row half scrolled under a page
+	// header must not grow out of the clipped area underneath it.
+	for (lv_obj_t *parent = lv_obj_get_parent(origin); parent; parent = lv_obj_get_parent(parent)) {
+		lv_area_t clip;
+		lv_obj_get_coords(parent, &clip);
+		if (clip.x1 <= clip.x2 && clip.y1 <= clip.y2) {
+			x1 = LV_MAX(x1, clip.x1);
+			y1 = LV_MAX(y1, clip.y1);
+			x2 = LV_MIN(x2, clip.x2);
+			y2 = LV_MIN(y2, clip.y2);
+		}
+	}
+	if (x2 < x1 || y2 < y1) {
+		if (target) {
+			switch_screen(target);
+		} else {
+			action();
+		}
+		return;
+	}
+	transition_from = (lv_area_t){x1, y1, x2, y2};
+	transition_to = (lv_area_t){0, 0, screen_w - 1, screen_h - 1};
+
+	int32_t radius = lv_obj_get_style_radius(origin, LV_PART_MAIN);
+	int32_t max_radius = LV_MIN(lv_area_get_width(&transition_from), lv_area_get_height(&transition_from)) / 2;
+	if (radius < 0) {
+		radius = 0;
+	}
+	if (radius == LV_RADIUS_CIRCLE || radius > max_radius) {
+		radius = max_radius;
+	}
+	lv_color_t color = lv_obj_get_style_bg_color(origin, LV_PART_MAIN);
+	lv_opa_t bg_opa = lv_obj_get_style_bg_opa(origin, LV_PART_MAIN);
+	if (bg_opa < LV_OPA_COVER) {
+		color = lv_color_mix(color, theme()->screen_bg, (uint8_t)bg_opa);
+	}
+	transition_from_radius = radius;
+	transition_from_color = color;
+	transition_to_color = theme()->screen_bg;
+	transition_target = target;
+	transition_action = action;
+
+	lv_obj_t *overlay = lv_obj_create(lv_layer_top());
+	if (!overlay) {
+		transition_target = NULL;
+		transition_action = NULL;
+		if (target) {
+			switch_screen(target);
+		} else {
+			action();
+		}
+		return;
+	}
+	transition_overlay = overlay;
+	lv_obj_remove_style_all(overlay);
+	lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
+	lv_obj_set_style_bg_color(overlay, transition_from_color, 0);
+	lv_obj_set_style_radius(overlay, radius, 0);
+	lv_obj_set_style_opa(overlay, LV_OPA_TRANSP, 0);
+	lv_obj_set_ignore_layout(overlay, true);
+	lv_obj_set_scrollable(overlay, false);
+	lv_obj_set_clickable(overlay, true);
+	lv_obj_add_event_cb(overlay, transition_swallow_cb, LV_EVENT_PRESSED, NULL);
+	lv_obj_add_event_cb(overlay, transition_swallow_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_move_foreground(overlay);
+	transition_apply(0);
+
+	lv_anim_t expand;
+	lv_anim_init(&expand);
+	lv_anim_set_var(&expand, overlay);
+	lv_anim_set_exec_cb(&expand, transition_expand_exec_cb);
+	lv_anim_set_values(&expand, 0, TRANSITION_PROGRESS_MAX);
+	lv_anim_set_duration(&expand, TRANSITION_EXPAND_MS);
+	lv_anim_set_path_cb(&expand, transition_path_ease_out_quart);
+	lv_anim_set_completed_cb(&expand, transition_expand_done_cb);
+	lv_anim_start(&expand);
+}
+
+void gridpage_transition_open(lv_obj_t *origin, lv_obj_t *target_screen) {
+	transition_start(origin, target_screen, NULL);
+}
+
+void gridpage_transition_action(lv_obj_t *origin, void (*action)(void)) {
+	transition_start(origin, NULL, action);
+}
+
 static void unavailable_cb(lv_event_t *e) {
 	if (player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active()) {
 		return; // this was a swipe across the tile, not a tap on it
@@ -63,13 +367,14 @@ static void unavailable_cb(lv_event_t *e) {
 	gui_notify_popup(message);
 }
 
-static void action_cb(lv_event_t *e) {
-	if (player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active()) {
-		return; // a swipe, not a tap
-	}
+static void tile_switch_cb(lv_event_t *e) {
+	lv_obj_t *target = lv_event_get_user_data(e);
+	gridpage_transition_open(lv_event_get_current_target(e), target);
+}
 
+static void tile_action_cb(lv_event_t *e) {
 	void (*action)(void) = (void (*)(void))lv_event_get_user_data(e);
-	action();
+	gridpage_transition_action(lv_event_get_current_target(e), action);
 }
 
 // The two children add_tile() puts on every tile, in the order it makes them.
@@ -662,9 +967,9 @@ static void add_tile(lv_obj_t *grid, const grid_entry_t *entry, int width, int h
 	}
 
 	if (entry->target) {
-		lv_obj_add_event_cb(tile, switch_screen_cb, LV_EVENT_CLICKED, *entry->target);
+		lv_obj_add_event_cb(tile, tile_switch_cb, LV_EVENT_CLICKED, *entry->target);
 	} else if (entry->action) {
-		lv_obj_add_event_cb(tile, action_cb, LV_EVENT_CLICKED, (void *)entry->action);
+		lv_obj_add_event_cb(tile, tile_action_cb, LV_EVENT_CLICKED, (void *)entry->action);
 	} else {
 		lv_obj_add_event_cb(tile, unavailable_cb, LV_EVENT_CLICKED, (void *)entry->label);
 		lv_obj_set_style_opa(icon, LV_OPA_40, 0);

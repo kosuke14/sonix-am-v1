@@ -3245,6 +3245,7 @@ int main(int argc, char **argv) {
 
 	init_fonts();
 	lv_init();
+	gridpage_transition_set_instant(true);
 	gui_config_t cfg = {bp_screen_w(), bp_screen_h(), bp_padding(), bp_status_bar_h(), card};
 	lv_display_create(cfg.screen_width, cfg.screen_height);
 	theme_init();

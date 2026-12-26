@@ -87,4 +87,17 @@ lv_obj_t *gridpage_empty_panel(lv_obj_t *screen, gui_config_t *cfg, const lv_ima
 // Either the tiles or the panel.
 void gridpage_show_empty(lv_obj_t *grid, lv_obj_t *panel, bool empty);
 
+// The tile-to-page transition shared by the home, Streaming and More menus:
+// a card grows from `origin` to fill the panel with easeOutQuart, then opens
+// `target_screen` (or runs `action`) and fades away over the destination.
+void gridpage_transition_open(lv_obj_t *origin, lv_obj_t *target_screen);
+void gridpage_transition_action(lv_obj_t *origin, void (*action)(void));
+
+// True while the expanding overlay is on screen and swallowing input.
+bool gridpage_transition_active(void);
+
+// Skips the animation and opens immediately. The headless UI suites set this
+// so a synthetic tap lands on its destination without driving LVGL's clock.
+void gridpage_transition_set_instant(bool instant);
+
 #endif /* GRIDPAGE_H */

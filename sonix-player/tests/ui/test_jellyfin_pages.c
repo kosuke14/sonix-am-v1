@@ -682,6 +682,7 @@ int main(int argc, char **argv) {
 	assert(lang_set("English"));
 
 	lv_init();
+	gridpage_transition_set_instant(true);
 	init_fonts();
 	static uint8_t fb[240 * 320 * 4];
 	lv_display_t *disp = lv_display_create(240, 320);

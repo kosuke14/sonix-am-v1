@@ -764,6 +764,80 @@ static void check_strip_text_lines(lv_obj_t *strip, int expected_lines, const ch
 	}
 }
 
+// The tile-to-page transition: a tap must not load the destination at once,
+// the overlay must front-load its growth (easeOutQuart), ignore a second tap
+// while it runs, and hand over to the destination before cleaning itself up.
+static void check_transition(lv_obj_t *grid) {
+	lv_screen_load(main_menu_screen);
+	lv_obj_update_layout(main_menu_screen);
+	uint32_t top_children = lv_obj_get_child_count(lv_layer_top());
+	lv_obj_t *tile = lv_obj_get_child(grid, 1); // Streaming
+	assert(tile);
+	lv_area_t area;
+	lv_obj_get_coords(tile, &area);
+	int start_w = lv_area_get_width(&area);
+	int screen_w = lv_display_get_horizontal_resolution(lv_display_get_default());
+
+	gridpage_transition_set_instant(false);
+	lv_obj_send_event(tile, LV_EVENT_CLICKED, NULL);
+	assert(gridpage_transition_active());
+	assert(lv_screen_active() == main_menu_screen);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children + 1);
+	lv_obj_t *overlay = lv_obj_get_child(lv_layer_top(), (int32_t)top_children);
+	assert(overlay);
+	lv_obj_update_layout(lv_layer_top());
+	lv_area_t oa;
+	lv_obj_get_coords(overlay, &oa);
+	assert(lv_area_get_width(&oa) == start_w);
+
+	// A quarter of the way through, easeOutQuart has already covered about 68%
+	// of the distance (linear would only be at 25%).
+	lv_tick_inc(75);
+	lv_timer_handler();
+	lv_obj_update_layout(lv_layer_top());
+	assert(gridpage_transition_active());
+	assert(lv_screen_active() == main_menu_screen);
+	lv_obj_get_coords(overlay, &oa);
+	int mid_w = start_w + (screen_w - start_w) / 2;
+	assert(lv_area_get_width(&oa) > mid_w);
+
+	// A second tap before the destination opens is swallowed by the overlay.
+	lv_obj_t *other = lv_obj_get_child(grid, 2);
+	assert(other);
+	lv_obj_send_event(other, LV_EVENT_CLICKED, NULL);
+	assert(lv_screen_active() == main_menu_screen);
+
+	lv_tick_inc(300);
+	lv_timer_handler();
+	assert(lv_screen_active() == streaming_screen);
+	assert(gridpage_transition_active()); // the short fade has begun
+	lv_tick_inc(150);
+	lv_timer_handler();
+	assert(!gridpage_transition_active());
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+
+	// The action-backed tiles (Music opens the file browser or the library)
+	// take the same route: the expansion runs first, then the action switches.
+	lv_screen_load(main_menu_screen);
+	lv_obj_update_layout(main_menu_screen);
+	lv_obj_t *music = lv_obj_get_child(grid, 0);
+	assert(music);
+	lv_obj_send_event(music, LV_EVENT_CLICKED, NULL);
+	assert(gridpage_transition_active());
+	assert(lv_screen_active() == main_menu_screen);
+	lv_tick_inc(320);
+	lv_timer_handler();
+	assert(lv_screen_active() == music_screen);
+	lv_tick_inc(150);
+	lv_timer_handler();
+	assert(!gridpage_transition_active());
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+
+	gridpage_transition_set_instant(true);
+	lv_screen_load(main_menu_screen);
+	lv_obj_update_layout(main_menu_screen);
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2 || argc == 3);
 	bool saved_icons_only = argc == 3;
@@ -786,6 +860,7 @@ int main(int argc, char **argv) {
 	assert(strcmp(tr("appearance_main_menu_icons_only"), "Main menu icons only") == 0);
 	init_fonts();
 	lv_init();
+	gridpage_transition_set_instant(true);
 	check_native_assets();
 	gui_config_t cfg = {bp_screen_w(), bp_screen_h(), bp_padding(), bp_status_bar_h(), "/tmp"};
 	lv_display_create(cfg.screen_width, cfg.screen_height);
@@ -1453,6 +1528,7 @@ int main(int argc, char **argv) {
 		check_grid(grid, true);
 	}
 
+	check_transition(grid);
 	lv_deinit();
 	unlink(config);
 	rmdir(dir);

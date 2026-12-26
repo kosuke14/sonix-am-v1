@@ -21,6 +21,7 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/confirm.h"
 #include "src/gui/shell/gui.h"
+#include "src/gui/shell/gridpage.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/shell/popover.h"
@@ -685,6 +686,7 @@ int main(int argc, char **argv) {
 
 	init_fonts();
 	lv_init();
+	gridpage_transition_set_instant(true);
 	gui_config_t cfg = {bp_screen_w(), bp_screen_h(), bp_padding(), bp_status_bar_h(), card_root_buf};
 	lv_display_t *disp = lv_display_create(cfg.screen_width, cfg.screen_height);
 	static uint8_t draw_buf[240 * 32 * 4];

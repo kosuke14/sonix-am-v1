@@ -66,6 +66,11 @@ void streaming_disable_preview_action(lv_obj_t *button, lv_obj_t *label) {
 	lv_obj_add_state(button, LV_STATE_DISABLED);
 }
 
+static void streaming_switch_cb(lv_event_t *e) {
+	lv_obj_t *target = lv_event_get_user_data(e);
+	gridpage_transition_open(lv_event_get_current_target(e), target);
+}
+
 static void streaming_list_build(gui_config_t *cfg) {
 	streaming_list = settingsrow_page(streaming_screen, cfg, "streaming");
 	player_sheet_attach_drag(streaming_list, true);
@@ -75,7 +80,7 @@ static void streaming_list_build(gui_config_t *cfg) {
 		if (item->addon && !addons_enabled(item->addon)) {
 			continue;
 		}
-		lv_obj_t *row = settingsrow_add(streaming_list, item->label, NULL, switch_screen_cb, *item->target);
+		lv_obj_t *row = settingsrow_add(streaming_list, item->label, NULL, streaming_switch_cb, *item->target);
 		settingsrow_add_icon(row, item->icon, item->tone);
 	}
 }

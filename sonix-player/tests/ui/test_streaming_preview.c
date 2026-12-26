@@ -9,6 +9,7 @@
 #include "src/gui/board_profile.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/popover.h"
+#include "src/gui/shell/gridpage.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/streaming/networkmusicpage.h"
@@ -163,6 +164,7 @@ int main(int argc, char **argv) {
 	font_ui_22 = font_ui_22_bold = font_ui_24 = font_ui_24_bold = lv_font_montserrat_22;
 	font_ui_26 = font_ui_28 = font_ui_32 = lv_font_montserrat_28;
 	lv_init();
+	gridpage_transition_set_instant(true);
 	gui_config_t cfg = {bp_screen_w(), bp_screen_h(), bp_padding(), bp_status_bar_h(), dir};
 	lv_display_create(cfg.screen_width, cfg.screen_height);
 	theme_init();
