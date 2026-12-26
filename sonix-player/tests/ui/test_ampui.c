@@ -116,6 +116,8 @@ static char last_confirm_title[128];
 static char last_confirm_message[256];
 static void (*last_confirm_ok)(void *user);
 static void *last_confirm_user;
+static void (*last_confirm_cancel)(void *user);
+static void *last_confirm_cancel_user;
 static bool confirm_up;
 
 void toast_busy(const char *key) { (void)key; busy_toasts++; }
@@ -132,6 +134,21 @@ void confirm_show(const char *title, const char *message, const char *ok_label,
 	snprintf(last_confirm_message, sizeof(last_confirm_message), "%s", message ? message : "");
 	last_confirm_ok = on_ok;
 	last_confirm_user = user;
+	last_confirm_cancel = NULL;
+	last_confirm_cancel_user = NULL;
+	confirm_up = true;
+}
+void confirm_show_with_cancel(const char *title, const char *message, const char *ok_label,
+							  void (*on_ok)(void *user), void *user, const char *cancel_label,
+							  void (*on_cancel)(void *user), void *cancel_user) {
+	(void)ok_label;
+	(void)cancel_label;
+	snprintf(last_confirm_title, sizeof(last_confirm_title), "%s", title ? tr(title) : "");
+	snprintf(last_confirm_message, sizeof(last_confirm_message), "%s", message ? message : "");
+	last_confirm_ok = on_ok;
+	last_confirm_user = user;
+	last_confirm_cancel = on_cancel;
+	last_confirm_cancel_user = cancel_user;
 	confirm_up = true;
 }
 void confirm_close(void) { confirm_up = false; }
@@ -192,14 +209,33 @@ bool playlist_remove_at(int index) { (void)index; return false; }
 void device_state_play_list(const char *const *list, int count, int start_index) {
 	(void)list; (void)count; (void)start_index;
 }
+static int test_play_ordered_at_calls;
+static char test_play_ordered_at_path[AMP_PATH_MAX];
+static double test_play_ordered_at_pos;
+void device_state_play_list_ordered_at(const char *const *list, int count, int start_index,
+									   double position) {
+	test_play_ordered_at_calls++;
+	snprintf(test_play_ordered_at_path, sizeof(test_play_ordered_at_path), "%s",
+			 list && count > 0 && list[start_index] ? list[start_index] : "");
+	test_play_ordered_at_pos = position;
+}
 
 /* ---- the streaming backends under the page -------------------------------- */
 
 bool ampstream_owns(const char *path) { return path && strncmp(path, "amp://", 6) == 0; }
 void ampautoplay_set_station(bool station) { (void)station; }
 void ampautoplay_tick(void) {}
+static bool test_amp_queue_ok;
 bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char paths[][AMP_PATH_MAX],
 					 const char **pointers, int *queued, int *selected, char *error, size_t size) {
+	if (test_amp_queue_ok && tracks && count > 0 && paths && pointers && queued && selected) {
+		snprintf(paths[0], AMP_PATH_MAX, "%s", "amp://9/0.aac");
+		pointers[0] = paths[0];
+		*queued = 1;
+		*selected = start >= 0 ? start : 0;
+		if (error && size) { error[0] = '\0'; }
+		return true;
+	}
 	(void)tracks; (void)count; (void)start; (void)paths; (void)pointers; (void)queued;
 	(void)selected;
 	if (error && size) { snprintf(error, size, "%s", "amp_ui_test"); }
@@ -220,6 +256,28 @@ unsigned ampstream_generation(void) { return 1; }
 void ampstream_prefetch(const char *path) { (void)path; }
 void ampstream_cancel(void) {}
 void ampstream_set_slow_start_cb(void (*cb)(int seconds)) { (void)cb; }
+static bool test_cache_available;
+bool ampstream_cache_available(void) { return test_cache_available; }
+bool ampstream_cache_active(void) {
+	return test_cache_available && config_get_int("applemusic", "cache_play", 0) != 0;
+}
+void ampstream_cache_tick(void) {}
+static bool test_resume_available;
+static ampapi_song_t test_resume_song;
+static double test_resume_position;
+bool ampstream_resume_peek(ampapi_song_t *song, double *position, double *duration) {
+	if (!test_resume_available) {
+		return false;
+	}
+	if (song) { *song = test_resume_song; }
+	if (position) { *position = test_resume_position; }
+	if (duration) { *duration = 240.0; }
+	return true;
+}
+void ampstream_resume_clear(void) { test_resume_available = false; }
+void ampstream_resume_note(const char *file, bool active, double position, double total, bool flush) {
+	(void)file; (void)active; (void)position; (void)total; (void)flush;
+}
 static bool test_amp_error_pending;
 static char test_amp_error_text[192];
 bool ampstream_take_error(char *out, size_t size) {
@@ -912,9 +970,62 @@ static void test_signed_out_welcome(void) {
 	lv_obj_remove_state(atmos_switch, LV_STATE_CHECKED);
 	lv_obj_send_event(atmos_switch, LV_EVENT_VALUE_CHANGED, NULL);
 	assert(config_get_int("applemusic", "atmos", 0) == 0);
+
+	// Cache-while-playing is present but disabled without a card. With a card
+	// it toggles the persisted [applemusic] cache_play setting.
+	lv_obj_t *cache_label = find_label_with_text(lv_screen_active(), tr("amp_cache_play"));
+	assert(cache_label);
+	lv_obj_t *cache_switch = child_of_type(lv_obj_get_parent(cache_label), &lv_switch_class);
+	assert(cache_switch);
+	assert(lv_obj_has_state(cache_switch, LV_STATE_DISABLED));
+	test_cache_available = true;
+	load_main_again();
+	lv_obj_t *user2 = button_with_icon(amp_screen, &icon_artist);
+	assert(user2);
+	press(user2);
+	cache_label = find_label_with_text(lv_screen_active(), tr("amp_cache_play"));
+	assert(cache_label);
+	cache_switch = child_of_type(lv_obj_get_parent(cache_label), &lv_switch_class);
+	assert(cache_switch && !lv_obj_has_state(cache_switch, LV_STATE_DISABLED));
+	lv_obj_add_state(cache_switch, LV_STATE_CHECKED);
+	lv_obj_send_event(cache_switch, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(config_get_int("applemusic", "cache_play", 0) == 1);
+	lv_obj_remove_state(cache_switch, LV_STATE_CHECKED);
+	lv_obj_send_event(cache_switch, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(config_get_int("applemusic", "cache_play", 0) == 0);
+	test_cache_available = false;
 	lv_timer_handler();
 	assert_inside_panel(lv_screen_active());
-	printf("PASS signed-out welcome -> login, top-right profile -> settings with quality/Atmos\n");
+	printf("PASS signed-out welcome -> login, top-right profile -> settings with quality/Atmos/cache\n");
+}
+
+static void test_amp_resume_prompt(void) {
+	test_signed_in = true;
+	memset(&test_resume_song, 0, sizeof(test_resume_song));
+	snprintf(test_resume_song.id, sizeof(test_resume_song.id), "%s", "12345");
+	snprintf(test_resume_song.play_id, sizeof(test_resume_song.play_id), "%s", "12345");
+	snprintf(test_resume_song.title, sizeof(test_resume_song.title), "%s", "Resume Song");
+	snprintf(test_resume_song.artist, sizeof(test_resume_song.artist), "%s", "Test Artist");
+	test_resume_position = 83.0;
+	test_resume_available = true;
+	test_amp_queue_ok = true;
+	confirm_up = false;
+	test_play_ordered_at_calls = 0;
+	load_main_again();
+	assert(confirm_up);
+	assert(strcmp(last_confirm_title, tr("amp_resume_title")) == 0);
+	assert(strstr(last_confirm_message, "Resume Song") != NULL);
+	assert(strstr(last_confirm_message, "1:23") != NULL);
+	assert(last_confirm_ok != NULL);
+	last_confirm_ok(last_confirm_user);
+	assert(test_play_ordered_at_calls == 1);
+	assert(strcmp(test_play_ordered_at_path, "amp://9/0.aac") == 0);
+	assert(test_play_ordered_at_pos > 82.9 && test_play_ordered_at_pos < 83.1);
+	assert(!test_resume_available);
+	test_amp_queue_ok = false;
+	test_signed_in = false;
+	confirm_up = false;
+	printf("PASS Apple Music resume prompt restores the saved position\n");
 }
 
 static void test_signed_in_tabs(void) {
@@ -1625,6 +1736,7 @@ int main(int argc, char **argv) {
 	lv_timer_handler();
 
 	test_signed_out_welcome();
+	test_amp_resume_prompt();
 	test_setup_lib_recent();
 	test_signed_in_tabs();
 	test_search_pills_menus_and_artist_pages();

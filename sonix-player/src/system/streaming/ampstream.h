@@ -137,6 +137,27 @@ void ampstream_set_slow_start_cb(void (*cb)(int seconds));
 // same notice when >=2 s. Called from the playback thread.
 void ampstream_file_note_wait(ampstream_file_t *file, double have_secs, double want_secs);
 
+// "Cache while playing" (Apple Music settings, SD card only). When the
+// setting is on and a writable card is mounted, completed tracks are kept in
+// .local/applemusic-cache on the card and reused after a restart; the active
+// track and the next two queue entries are downloaded fully in the background
+// so playback keeps going when the network drops. Off or no card keeps the
+// old temporary-file-only behaviour.
+bool ampstream_cache_available(void);
+bool ampstream_cache_active(void);
+// Called from the GUI poll while an Apple Music track is queued: keeps up to
+// two upcoming entries warming in the persistent cache when the setting is on.
+void ampstream_cache_tick(void);
+
+// The last Apple Music position, persisted across a shutdown/reboot so the
+// next visit to the Apple Music app can offer to continue where it stopped.
+// `active` is true while playing or paused; `flush` forces the write (shutdown
+// path) instead of the periodic throttle. A non-Apple track clears the saved
+// Apple position when it has a path; an empty path preserves it.
+void ampstream_resume_note(const char *file, bool active, double position, double total, bool flush);
+bool ampstream_resume_peek(ampapi_song_t *song, double *position, double *duration);
+void ampstream_resume_clear(void);
+
 // Display metadata for the queue entry the path names.
 bool ampstream_metadata(const char *path, song_metadata_t *out);
 

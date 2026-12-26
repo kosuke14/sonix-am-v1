@@ -184,6 +184,16 @@ static void record_current_track_play(void) {
 
 		device_state_t state;
 		device_state_get(&state);
+		if (state.live) {
+			ampstream_resume_clear();
+		} else if (ampstream_owns(state.current_file) ||
+				   (state.current_file[0] && state.status == AUDIO_STATUS_PLAYING)) {
+			// A paused local file restored at boot has not replaced the Apple
+			// Music session: keep the saved Apple position until the listener
+			// actually starts something else.
+			ampstream_resume_note(state.current_file, state.status != AUDIO_STATUS_STOPPED,
+								  state.progress_current_secs, state.progress_total_secs, false);
+		}
 
 		if (!state.current_file[0] || state.live) {
 			return;
@@ -274,6 +284,13 @@ void device_state_remember_flush(void) {
 	device_state_t state;
 	device_state_get(&state);
 	flush_book_position(&state);
+	if (state.live) {
+		ampstream_resume_clear();
+	} else if (ampstream_owns(state.current_file) ||
+			   (state.current_file[0] && state.status == AUDIO_STATUS_PLAYING)) {
+		ampstream_resume_note(state.current_file, state.status != AUDIO_STATUS_STOPPED,
+							  state.progress_current_secs, state.progress_total_secs, true);
+	}
 	if (!remember_enabled()) {
 		return;
 	}

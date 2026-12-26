@@ -53,6 +53,7 @@ static lv_obj_t *login_row, *signout_row, *test_row, *account_row;
 static lv_obj_t *quality_card, *note_quality, *note_2fa, *note_settings;
 static lv_obj_t *quality_pill[4], *quality_pills_parent;
 static lv_obj_t *atmos_card, *atmos_switch, *note_atmos;
+static lv_obj_t *cache_card, *cache_switch, *note_cache;
 static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
 static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
@@ -60,6 +61,11 @@ static gui_config_t *config;
 static bool busy;
 static bool remember_checked; // the private file exists; the switch mirrors it
 static char pending_user[128], pending_pass[128]; // wiped once the outcome is in
+static bool resume_prompt_checked;
+static bool resume_pending;
+static ampapi_song_t resume_song;
+static double resume_position;
+static void maybe_resume_prompt(void);
 
 // One page of search results, which is what the low-end screen needs.
 #define AMP_PAGE 30
@@ -975,7 +981,7 @@ static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
 	lv_obj_t *const always[] = {quality_card, test_row, note_settings, note_quality, atmos_card,
-								note_atmos};
+								note_atmos, cache_card, note_cache};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
 		if (login_only[i]) {
@@ -1016,6 +1022,15 @@ static void settings_refresh(void) {
 			lv_obj_remove_state(atmos_switch, LV_STATE_CHECKED);
 		}
 	}
+	if (cache_switch) {
+		bool available = ampstream_cache_available();
+		lv_obj_set_state(cache_switch, LV_STATE_DISABLED, !available);
+		if (available && config_get_int("applemusic", "cache_play", 0) != 0) {
+			lv_obj_add_state(cache_switch, LV_STATE_CHECKED);
+		} else {
+			lv_obj_remove_state(cache_switch, LV_STATE_CHECKED);
+		}
+	}
 	if (remember_switch) {
 		if (remember_checked) {
 			lv_obj_add_state(remember_switch, LV_STATE_CHECKED);
@@ -1032,6 +1047,93 @@ static void apply_state(result_t *result) {
 	snprintf(session_apple_id, sizeof(session_apple_id), "%s", result->apple_id);
 	update_main_ui();
 	settings_refresh();
+}
+
+// A short, UTF-8-safe title for the resume card. Long Apple titles are common
+// and the confirmation card is only 216 px wide on the V1.
+static void amp_resume_title_text(const char *src, char *out, size_t size) {
+	if (!out || size == 0) {
+		return;
+	}
+	out[0] = '\0';
+	if (!src || size < 4) {
+		return;
+	}
+	size_t full = strlen(src);
+	size_t max = size > 4 ? size - 4 : 0;
+	size_t cut = full > max ? max : full;
+	if (full > max) {
+		while (cut > 0 && ((unsigned char)src[cut] & 0xC0) == 0x80) {
+			cut--;
+		}
+	}
+	memcpy(out, src, cut);
+	if (full > max) {
+		memcpy(out + cut, "...", 3);
+		cut += 3;
+	}
+	out[cut] = '\0';
+}
+
+static void amp_resume_play_cb(void *user) {
+	(void)user;
+	if (!resume_pending) {
+		return;
+	}
+	ampapi_song_t song = resume_song;
+	double pos = resume_position;
+	resume_pending = false;
+	ampstream_resume_clear();
+	if (!ampnative_signed_in()) {
+		toast_error("amp_not_authenticated");
+		return;
+	}
+	char paths[1][AMP_PATH_MAX];
+	const char *pointers[1] = {NULL};
+	int queued = 0, selected = 0;
+	char error[192] = "";
+	if (!ampstream_queue(&song, 1, 0, paths, pointers, &queued, &selected, error, sizeof(error))) {
+		toast_error(error[0] ? error : "ampapi_failed");
+		return;
+	}
+	station_playback_begin(false);
+	streamturn_abandon_all();
+	device_state_play_list_ordered_at(pointers, queued, selected, pos);
+	player_open_when_ready(pointers[selected]);
+}
+
+static void amp_resume_cancel_cb(void *user) {
+	(void)user;
+	resume_pending = false;
+	ampstream_resume_clear();
+}
+
+// Shown once per boot when the player was shut down or rebooted while an Apple
+// Music track was playing or paused. Entering the Apple Music app is the point
+// where the listener expects the music app to offer its own place back; other
+// apps and the generic boot restore are left alone.
+static void maybe_resume_prompt(void) {
+	if (resume_prompt_checked || !session_signed_in) {
+		return;
+	}
+	resume_prompt_checked = true;
+	ampapi_song_t song;
+	double pos = 0.0, duration = 0.0;
+	if (!ampstream_resume_peek(&song, &pos, &duration) || pos < 1.0) {
+		return;
+	}
+	resume_song = song;
+	resume_position = pos;
+	resume_pending = true;
+	char title[72];
+	amp_resume_title_text(song.title[0] ? song.title : song.artist, title, sizeof(title));
+	int secs = (int)(pos + 0.5);
+	char clock[16];
+	snprintf(clock, sizeof(clock), "%d:%02d", secs / 60, secs % 60);
+	char message[256];
+	snprintf(message, sizeof(message), tr("amp_resume_note"), title, clock);
+	confirm_show_with_cancel("amp_resume_title", message, "amp_resume_continue", amp_resume_play_cb,
+							 NULL, NULL, amp_resume_cancel_cb, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,6 +1240,25 @@ static void atmos_cb(lv_event_t *e) {
 	bool on = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
 	config_set_int("applemusic", "atmos", on ? 1 : 0);
 	config_save();
+}
+
+// Persistent card cache for Apple Music. Only meaningful with a writable SD
+// card: the switch is disabled when no card is mounted, and the stream code
+// consults both the setting and the card state on every track.
+static void cache_cb(lv_event_t *e) {
+	(void)e;
+	bool on = lv_obj_has_state(cache_switch, LV_STATE_CHECKED);
+	if (on && !ampstream_cache_available()) {
+		toast_error("sd_card_missing");
+		settings_refresh();
+		return;
+	}
+	config_set_int("applemusic", "cache_play", on ? 1 : 0);
+	config_save();
+	settings_refresh();
+	if (on) {
+		ampstream_cache_tick();
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -4562,6 +4683,7 @@ static void amp_screen_loaded_cb(lv_event_t *e) {
 	update_main_ui();
 	if (session_signed_in) {
 		select_tab(active_tab);
+		maybe_resume_prompt();
 	}
 }
 
@@ -4780,6 +4902,12 @@ void amppage_init(gui_config_t *cfg) {
 	// otherwise play the selected sound quality.
 	atmos_card = settingsrow_toggle(container, "amp_atmos", &atmos_switch, atmos_cb);
 	note_atmos = add_note(container, "amp_atmos_note");
+
+	// Persistent stream cache on the microSD card. The stream layer reads
+	// both this setting and the live card state, so removing the card turns
+	// the feature off without forgetting the preference.
+	cache_card = settingsrow_toggle(container, "amp_cache_play", &cache_switch, cache_cb);
+	note_cache = add_note(container, "amp_cache_play_note");
 
 	signout_row = settingsrow_action(container, "amp_sign_out", logout_cb, NULL);
 	settingsrow_add_icon(signout_row, &icon_close, THEME_SEMANTIC_RED);
@@ -5247,11 +5375,15 @@ static void poll_cb(lv_timer_t *timer) {
 				}
 				update_main_ui();
 				select_tab(active_tab);
+				maybe_resume_prompt();
 			} else if (logout_ok) {
 				clear_tab_caches();
 				station_playback_begin(false);
 				active_tab = AMP_TAB_HOME;
 				recent_searches_clear();
+				ampstream_resume_clear();
+				resume_prompt_checked = false;
+				resume_pending = false;
 				if (lv_screen_active() != amp_screen) {
 					switch_screen_return_to(amp_screen);
 				}
@@ -5302,10 +5434,17 @@ static void poll_cb(lv_timer_t *timer) {
 		}
 	}
 
+	// Persistent cache comes first: while it is active the stream layer warms
+	// the current track and the next two queue entries on the card itself, so
+	// the near-end spare-slot prefetch below would fight that background job.
+	if (ampstream_cache_active()) {
+		ampstream_cache_tick();
+	}
+
 	if (audio_get_status() == AUDIO_STATUS_PLAYING) {
 		char current[512];
 		audio_get_current_file(current, sizeof(current));
-		if (ampstream_owns(current)) {
+		if (ampstream_owns(current) && !ampstream_cache_active()) {
 			// Near the end of a track, once its own paced producer has
 			// finished, warm the next queue entry into the spare slot. The
 			// handoff then has the codec header and opening reserve ready
@@ -5319,6 +5458,13 @@ static void poll_cb(lv_timer_t *timer) {
 			} else {
 				ampstream_prefetch(NULL);
 			}
+		}
+	}
+	if (settings_screen && cache_switch && lv_screen_active() == settings_screen) {
+		bool available = ampstream_cache_available();
+		bool disabled = lv_obj_has_state(cache_switch, LV_STATE_DISABLED);
+		if ((!available) != disabled) {
+			settings_refresh();
 		}
 	}
 	radio_refill_tick();

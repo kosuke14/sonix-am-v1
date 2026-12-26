@@ -20,7 +20,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
+
+static char g_sd_root[256];
 
 // ---------------------------------------------------------------------------
 // box building: a tiny writer for the fMP4 fixtures
@@ -438,9 +442,12 @@ bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
 	return true;
 }
 
+static int g_playback_calls;
+
 int ampapi_playback(const char *dev_token, const char *music_user_token, const char *adam_id,
 					char *playlist_url, size_t playlist_size, char *key_server,
 					size_t key_server_size, char *error, size_t error_size) {
+	g_playback_calls++;
 	(void)dev_token;
 	(void)music_user_token;
 	(void)adam_id;
@@ -630,6 +637,16 @@ static void load_page(void) {
 	assert(queued == 2 && selected == 0);
 }
 
+static bool wait_for_file(const char *path, int timeout_ms) {
+	for (int waited = 0; waited <= timeout_ms; waited += 20) {
+		if (access(path, F_OK) == 0) {
+			return true;
+		}
+		usleep(20 * 1000);
+	}
+	return access(path, F_OK) == 0;
+}
+
 static bool amp_read_some(const char *path, size_t want) {
 	ampstream_info_t info;
 	ampstream_file_t *file = NULL;
@@ -654,6 +671,9 @@ static bool amp_read_some(const char *path, size_t want) {
 
 int main(void) {
 	signal(SIGPIPE, SIG_IGN);
+	snprintf(g_sd_root, sizeof(g_sd_root), "%s", "/tmp/sonix-ampstream-sd-XXXXXX");
+	assert(mkdtemp(g_sd_root) != NULL);
+	assert(setenv("SONIX_TEST_SD_ROOT", g_sd_root, 1) == 0);
 	// ---- the fixtures and the fakes ----
 	build_init(&g_init);
 	uint8_t d0[20], c1[36], c2[36], c3[36], c4[36];
@@ -1051,6 +1071,147 @@ int main(void) {
 	g_jtrack_enabled = false;
 	g_variant_custom[0] = '\0';
 	fprintf(stderr, "far/backward HLS segment jump ok\n");
+
+	// ---- cache while playing: complete card entry survives reset/restart ----
+	config_set_int("applemusic", "cache_play", 1);
+	config_set_int("applemusic", "cache_max_mb", 2);
+	load_page();
+	char cache_a[700], cache_b[700], cache_a_done[720], cache_b_done[720];
+	snprintf(cache_a, sizeof(cache_a), "%s/.local/applemusic-cache/ampcache-4401234567-q0-a0.amp",
+			 g_sd_root);
+	snprintf(cache_b, sizeof(cache_b), "%s/.local/applemusic-cache/ampcache-8800000002-q0-a0.amp",
+			 g_sd_root);
+	snprintf(cache_a_done, sizeof(cache_a_done), "%s.done", cache_a);
+	snprintf(cache_b_done, sizeof(cache_b_done), "%s.done", cache_b);
+	assert(access(cache_a_done, F_OK) != 0);
+	int calls_before_cache = g_playback_calls;
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *cache_bridge = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(cache_bridge);
+	assert(amp_read_some(g_paths[0], 4096));
+	assert(wait_for_file(cache_a_done, 3000));
+	assert(access(cache_a, F_OK) == 0);
+	assert(g_playback_calls == calls_before_cache + 1);
+	ampstream_release(cache_bridge);
+
+	// A fresh queue (what a restart builds) finds the completed entry and
+	// makes no playback/network dispatch for it.
+	ampstream_reset();
+	int calls_cached = g_playback_calls;
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *cached_bridge = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(cached_bridge);
+	assert(g_playback_calls == calls_cached);
+	assert(amp_read_some(g_paths[0], 4096));
+
+	// The cache tick warms the next queued track to completion in the spare
+	// slot while the cached current track is playing.
+	for (int i = 0; i < 200 && access(cache_b_done, F_OK) != 0; i++) {
+		ampstream_cache_tick();
+		usleep(20 * 1000);
+	}
+	assert(access(cache_b_done, F_OK) == 0);
+	ampstream_release(cached_bridge);
+	ampstream_reset();
+	int calls_both_cached = g_playback_calls;
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *ca = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(ca && amp_read_some(g_paths[0], 4096));
+	ampstream_release(ca);
+	assert(ampstream_prepare(g_paths[1], sizeof(g_paths[1])));
+	streambridge_t *cb = ampstream_acquire(g_paths[1], &duration, &bitrate);
+	assert(cb && amp_read_some(g_paths[1], 4096));
+	ampstream_release(cb);
+	assert(g_playback_calls == calls_both_cached);
+	fprintf(stderr, "cache while playing: complete track and next prefetch persist offline\n");
+
+	// ---- resume state survives a shutdown-style flush, clears on local play ----
+	ampstream_resume_clear();
+	ampapi_song_t resume_song;
+	double resume_pos = 0.0, resume_dur = 0.0;
+	assert(!ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+	ampstream_resume_note(g_paths[0], true, 42.5, 60.0, true);
+	assert(ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+	assert(strcmp(resume_song.id, "4401234567") == 0);
+	assert(resume_pos > 42.4 && resume_pos < 42.6);
+	assert(resume_dur > 59.9 && resume_dur < 60.1);
+	ampstream_resume_note(g_paths[0], true, 48.0, 60.0, true);
+	assert(ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+	assert(resume_pos > 47.9 && resume_pos < 48.1);
+	ampstream_resume_note("/music/local.flac", true, 10.0, 100.0, false);
+	assert(!ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+	ampstream_resume_note(g_paths[0], true, 22.0, 60.0, true);
+	assert(ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+	ampstream_resume_note(g_paths[0], false, 22.0, 60.0, true);
+	assert(!ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+	fprintf(stderr, "resume position saves/loads and clears on local playback or stop\n");
+
+	// ---- cache cap + eviction: oldest complete entry goes, newest stays ----
+	enum { TEST_AMP_HEADER_SIZE = 56 };
+	uint8_t dummy_header[TEST_AMP_HEADER_SIZE];
+	FILE *hf = fopen(cache_a, "rb");
+	assert(hf && fread(dummy_header, 1, sizeof(dummy_header), hf) == sizeof(dummy_header));
+	fclose(hf);
+	char saved_root[256];
+	snprintf(saved_root, sizeof(saved_root), "%s", g_sd_root);
+	char evroot[] = "/tmp/sonix-ampstream-ev-XXXXXX";
+	assert(mkdtemp(evroot) != NULL);
+	snprintf(g_sd_root, sizeof(g_sd_root), "%s", evroot);
+	assert(setenv("SONIX_TEST_SD_ROOT", g_sd_root, 1) == 0);
+	char evdir[700], ev_local[700];
+	snprintf(ev_local, sizeof(ev_local), "%.580s/.local", g_sd_root);
+	snprintf(evdir, sizeof(evdir), "%.580s/applemusic-cache", ev_local);
+	assert(mkdir(ev_local, 0755) == 0 && mkdir(evdir, 0755) == 0);
+	const char *dummy[2] = {"ampcache-oldest-q0-a0.amp", "ampcache-newer-q0-a0.amp"};
+	uint8_t zeros[4096];
+	memset(zeros, 0, sizeof(zeros));
+	for (int k = 0; k < 2; k++) {
+		char p[800], done[820];
+		snprintf(p, sizeof(p), "%s/%s", evdir, dummy[k]);
+		snprintf(done, sizeof(done), "%s.done", p);
+		FILE *df = fopen(p, "wb");
+		assert(df);
+		assert(fwrite(dummy_header, 1, sizeof(dummy_header), df) == sizeof(dummy_header));
+		for (int n = 0; n < 200; n++) {
+			assert(fwrite(zeros, 1, sizeof(zeros), df) == sizeof(zeros));
+		}
+		fclose(df);
+		FILE *mf = fopen(done, "wb");
+		assert(mf && fwrite("ok\n", 1, 3, mf) == 3);
+		fclose(mf);
+		struct utimbuf tb = {.actime = 1700000000 + k * 100, .modtime = 1700000000 + k * 100};
+		assert(utime(p, &tb) == 0);
+	}
+	ampapi_song_t evsong;
+	memset(&evsong, 0, sizeof(evsong));
+	snprintf(evsong.id, sizeof(evsong.id), "9900000003");
+	snprintf(evsong.title, sizeof(evsong.title), "Eviction Track");
+	evsong.duration_ms = 5000;
+	char evpaths[1][AMP_PATH_MAX];
+	const char *evptr[1];
+	int evq = 0, evsel = 0;
+	char everr[192] = "";
+	assert(ampstream_queue(&evsong, 1, 0, evpaths, evptr, &evq, &evsel, everr, sizeof(everr)));
+	assert(ampstream_prepare(evpaths[0], sizeof(evpaths[0])));
+	streambridge_t *evb = ampstream_acquire(evpaths[0], &duration, &bitrate);
+	assert(evb && amp_read_some(evpaths[0], 4096));
+	char evnew_done[820];
+	snprintf(evnew_done, sizeof(evnew_done),
+			 "%s/ampcache-9900000003-q0-a0.amp.done", evdir);
+	assert(wait_for_file(evnew_done, 3000));
+	ampstream_release(evb);
+	char oldpath[800], newpath[800];
+	snprintf(oldpath, sizeof(oldpath), "%s/%s", evdir, dummy[0]);
+	snprintf(newpath, sizeof(newpath), "%s/%s", evdir, dummy[1]);
+	assert(access(oldpath, F_OK) != 0);
+	assert(access(newpath, F_OK) == 0);
+	ampstream_reset();
+	snprintf(g_sd_root, sizeof(g_sd_root), "%s", saved_root);
+	assert(setenv("SONIX_TEST_SD_ROOT", g_sd_root, 1) == 0);
+	config_set_int("applemusic", "cache_play", 0);
+	fprintf(stderr, "cache eviction removes the oldest entry under the cap\n");
 
 	// ---- teardown ----
 	ampstream_reset();

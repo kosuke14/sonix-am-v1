@@ -6,6 +6,7 @@
 #include "ampfp4.h"
 #include "ampfairplay.h"
 #include "ampkey.h"
+#include "src/system/core/config.h"
 #include "src/system/net/http.h"
 #include "src/system/streaming/streamturn.h"
 #include "src/system/decode/growfile.h"
@@ -21,12 +22,17 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 // Provided by the device layer in the full firmware; weak so small host suites
 // that compile ampstream.c without system.c still link.
 __attribute__((weak)) const char *storage_sd_root(void);
+__attribute__((weak)) const char *storage_sd_device(void) { return "test"; }
+__attribute__((weak)) bool storage_card_attached(void) { return true; }
+__attribute__((weak)) bool storage_sd_writable(void) { return true; }
 
 // The producer half of Apple Music playback. One run_source() behind each
 // bridge owns the whole pipeline: the playback dispatch through the native
@@ -152,12 +158,26 @@ static long amp_last_slow_notice_ms;
 // ---------------------------------------------------------------------------
 
 #define AMP_KEY_CACHE 8
+#define AMP_CACHE_PREFIX "ampcache-"
+#define AMP_CACHE_PROTECT_MAX 8
+#define AMP_CACHE_MAX_ENTRIES 256
+#define AMP_CACHE_DEFAULT_MAX_MB 1024
+#define AMP_CACHE_MIN_FREE (256LL * 1024LL * 1024LL)
+#define AMP_CACHE_IDX_MAGIC "AMPIDX1\n"
+#define AMP_CACHE_RESUME_MAGIC "AMPRES01"
+#define AMP_CACHE_RESUME_VERSION 1u
 
 typedef struct {
 	char adam_id[32];
 	int slot_index;
 	streambridge_source_t *src;
 	char file_path[512];
+	char amp_path[AMP_PATH_MAX]; // the pseudo-path this source was opened for
+	unsigned temp_seq;           // sequence for the non-persistent fallback name
+	char protect[AMP_CACHE_PROTECT_MAX][512];
+	int protect_count;
+	bool cache_persist;  // writing straight into the SD cache entry
+	bool cache_eligible; // still a complete-track download (no seek jump)
 	FILE *out;
 	long file_pos;
 	long flushed_pos;
@@ -662,7 +682,7 @@ static void amp_net_progress(amp_source_t *st, size_t bytes) {
 		want = (double)AMP_FILE_HEADER_SIZE;
 	}
 	st->start_reserve = (long)want;
-	if ((long)st->pace_bytes < st->start_reserve) {
+	if (!st->cache_persist && (long)st->pace_bytes < st->start_reserve) {
 		st->pace_bytes = (size_t)st->start_reserve;
 		if (st->pace_bytes > (size_t)AMP_PACE_MAX) {
 			st->pace_bytes = (size_t)AMP_PACE_MAX;
@@ -1250,6 +1270,560 @@ static bool amp_file_parse_header(const uint8_t *h, ampstream_info_t *out) {
 }
 
 static bool amp_dir_ensure(const char *path);
+static const char *song_play_id(const ampapi_song_t *song);
+
+// ---------------------------------------------------------------------------
+// "Cache while playing": persistent decrypted streams on the SD card
+// ---------------------------------------------------------------------------
+
+// The on-card cache lives beside the temporary stream files and is keyed by
+// the song's catalog play id plus the selected rendition. A complete entry is
+// <name>.amp (the same container the decoder already reads) with a <name>.done
+// marker written only after the producer reached a clean end and fsynced the
+// data; a <name>.idx sidecar carries the seek checkpoints. Incomplete files
+// carry no marker and are swept/overwritten, so a power loss mid-download can
+// never turn into a corrupt track that is later played as complete.
+static bool amp_card_ready(void) {
+	const char *sd = storage_sd_root ? storage_sd_root() : NULL;
+	if (!sd || !sd[0]) {
+		return false;
+	}
+	if (!storage_card_attached() || !storage_sd_writable()) {
+		return false;
+	}
+	const char *dev = storage_sd_device();
+	if (!dev || !dev[0]) {
+		return false;
+	}
+	return true;
+}
+
+bool ampstream_cache_available(void) { return amp_card_ready(); }
+
+static int amp_cache_max_mb(void) {
+	long mb = config_get_int("applemusic", "cache_max_mb", AMP_CACHE_DEFAULT_MAX_MB);
+	if (mb <= 0) {
+		mb = AMP_CACHE_DEFAULT_MAX_MB;
+	}
+	if (mb > 1024 * 1024) {
+		mb = 1024 * 1024;
+	}
+	return (int)mb;
+}
+
+bool ampstream_cache_active(void) {
+	return amp_card_ready() && config_get_int("applemusic", "cache_play", 0) != 0;
+}
+
+static bool amp_cache_dir_path(char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	if (!amp_card_ready()) {
+		return false;
+	}
+	const char *sd = storage_sd_root();
+	if (!sd || !sd[0]) {
+		return false;
+	}
+	char dir[800];
+	int n = snprintf(dir, sizeof(dir), "%.700s/.local/applemusic-cache", sd);
+	if (n < 0 || (size_t)n >= sizeof(dir)) {
+		return false;
+	}
+	char probe[820];
+	snprintf(probe, sizeof(probe), "%.810s/x", dir);
+	if (!amp_dir_ensure(probe)) {
+		return false;
+	}
+	snprintf(out, out_size, "%s", dir);
+	return true;
+}
+
+static void amp_cache_safe_id(const char *src, char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return;
+	}
+	size_t j = 0;
+	for (const unsigned char *p = (const unsigned char *)(src ? src : ""); *p && j + 1 < out_size; p++) {
+		unsigned char c = *p;
+		if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' ||
+			c == '_') {
+			out[j++] = (char)c;
+		} else {
+			out[j++] = '_';
+		}
+	}
+	if (j == 0 && out_size > 1) {
+		out[j++] = 'x';
+	}
+	out[j] = '\0';
+}
+
+static bool amp_cache_song_path(const ampapi_song_t *song, char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	if (!song) {
+		return false;
+	}
+	const char *id = song_play_id(song);
+	if (!id || !id[0]) {
+		return false;
+	}
+	char dir[800];
+	if (!amp_cache_dir_path(dir, sizeof(dir))) {
+		return false;
+	}
+	char safe[80];
+	amp_cache_safe_id(id, safe, sizeof(safe));
+	int quality = (int)config_get_int("applemusic", "quality", 0);
+	if (quality < 0 || quality > 3) {
+		quality = 0;
+	}
+	int atmos = config_get_int("applemusic", "atmos", 0) != 0 ? 1 : 0;
+	int n = snprintf(out, out_size, "%.400s/%s%s-q%d-a%d.amp", dir, AMP_CACHE_PREFIX, safe, quality, atmos);
+	return n > 0 && (size_t)n < out_size;
+}
+
+static bool amp_cache_is_path(const char *path) {
+	if (!path || !path[0]) {
+		return false;
+	}
+	const char *base = strrchr(path, '/');
+	base = base ? base + 1 : path;
+	size_t len = strlen(base);
+	return strncmp(base, AMP_CACHE_PREFIX, strlen(AMP_CACHE_PREFIX)) == 0 && len > 4 &&
+		   strcmp(base + len - 4, ".amp") == 0;
+}
+
+static void amp_cache_sidecar(const char *amp_path, const char *suffix, char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return;
+	}
+	out[0] = '\0';
+	if (!amp_path || !amp_path[0] || !suffix) {
+		return;
+	}
+	snprintf(out, out_size, "%.500s%s", amp_path, suffix);
+}
+
+static bool amp_cache_read_header(const char *amp_path, ampstream_info_t *out) {
+	FILE *f = fopen(amp_path ? amp_path : "", "rb");
+	if (!f) {
+		return false;
+	}
+	uint8_t header[AMP_FILE_HEADER_SIZE];
+	size_t got = fread(header, 1, sizeof(header), f);
+	fclose(f);
+	if (got != sizeof(header)) {
+		return false;
+	}
+	return amp_file_parse_header(header, out);
+}
+
+static bool amp_cache_complete(const char *amp_path, ampstream_info_t *info_out) {
+	if (!amp_cache_is_path(amp_path)) {
+		return false;
+	}
+	char done[540];
+	amp_cache_sidecar(amp_path, ".done", done, sizeof(done));
+	struct stat st;
+	if (stat(amp_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= AMP_FILE_HEADER_SIZE) {
+		return false;
+	}
+	if (stat(done, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+		return false;
+	}
+	if (info_out) {
+		return amp_cache_read_header(amp_path, info_out);
+	}
+	ampstream_info_t info;
+	return amp_cache_read_header(amp_path, &info);
+}
+
+static bool amp_cache_marker_exists(const char *amp_path, const char *suffix) {
+	char path[540];
+	amp_cache_sidecar(amp_path, suffix, path, sizeof(path));
+	struct stat st;
+	return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void amp_cache_remove_markers(const char *amp_path) {
+	char path[540];
+	amp_cache_sidecar(amp_path, ".done", path, sizeof(path));
+	unlink(path);
+	amp_cache_sidecar(amp_path, ".idx", path, sizeof(path));
+	unlink(path);
+}
+
+static bool amp_cache_free_bytes(const char *dir, long long *out) {
+	struct statvfs vfs;
+	if (!dir || !out || statvfs(dir, &vfs) != 0) {
+		return false;
+	}
+	unsigned long long unit = vfs.f_frsize ? (unsigned long long)vfs.f_frsize : (unsigned long long)vfs.f_bsize;
+	*out = (long long)((unsigned long long)vfs.f_bavail * unit);
+	return true;
+}
+
+typedef struct {
+	char path[540];
+	char done[544];
+	char idx[544];
+	long long bytes;
+	time_t mtime;
+} amp_cache_entry_t;
+
+static int amp_cache_entry_cmp(const void *a, const void *b) {
+	const amp_cache_entry_t *ea = a;
+	const amp_cache_entry_t *eb = b;
+	if (ea->mtime < eb->mtime) {
+		return -1;
+	}
+	if (ea->mtime > eb->mtime) {
+		return 1;
+	}
+	return strcmp(ea->path, eb->path);
+}
+
+static bool amp_cache_is_protected(const amp_source_t *st, const char *path) {
+	if (!st || !path) {
+		return false;
+	}
+	for (int i = 0; i < st->protect_count; i++) {
+		if (strcmp(st->protect[i], path) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void amp_cache_add_protected(amp_source_t *st, const char *path) {
+	if (!st || !path || !path[0] || !amp_cache_is_path(path) || st->protect_count >= AMP_CACHE_PROTECT_MAX) {
+		return;
+	}
+	for (int i = 0; i < st->protect_count; i++) {
+		if (strcmp(st->protect[i], path) == 0) {
+			return;
+		}
+	}
+	snprintf(st->protect[st->protect_count++], sizeof(st->protect[0]), "%.511s", path);
+}
+
+// Makes room for `need_bytes` of new cache data inside the configured cap and
+// the free-space floor, deleting the least recently used complete entries
+// first. Protected paths (the track being opened and anything queued near it)
+// are never offered for deletion. Returns false when the card still cannot
+// take the track, in which case the caller falls back to a temporary file.
+static bool amp_cache_make_room(const amp_source_t *st, long need_bytes) {
+	char dir[800];
+	if (!amp_cache_dir_path(dir, sizeof(dir))) {
+		return false;
+	}
+	if (need_bytes < 0) {
+		need_bytes = 0;
+	}
+	long long cap = (long long)amp_cache_max_mb() * 1024LL * 1024LL;
+	long long free_bytes = 0;
+	bool have_free = amp_cache_free_bytes(dir, &free_bytes);
+	long long total = 0;
+
+	DIR *d = opendir(dir);
+	if (!d) {
+		return false;
+	}
+	amp_cache_entry_t *entries = calloc(AMP_CACHE_MAX_ENTRIES, sizeof(*entries));
+	int count = 0;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		const char *name = de->d_name;
+		size_t nlen = strlen(name);
+		if (strncmp(name, AMP_CACHE_PREFIX, strlen(AMP_CACHE_PREFIX)) != 0 || nlen <= 4 ||
+			strcmp(name + nlen - 4, ".amp") != 0) {
+			continue;
+		}
+		char full[600];
+		if (snprintf(full, sizeof(full), "%s/%s", dir, name) >= (int)sizeof(full)) {
+			continue;
+		}
+		struct stat stbuf;
+		if (stat(full, &stbuf) != 0 || !S_ISREG(stbuf.st_mode)) {
+			continue;
+		}
+		long long bytes = (long long)stbuf.st_size;
+		bool complete = amp_cache_complete(full, NULL);
+		bool growing = growfile_is_growing(full);
+		bool protected = amp_cache_is_protected(st, full);
+		if (!complete) {
+			if (!growing && !protected) {
+				// An incomplete entry no producer is writing is a leftover
+				// from a crash or a cancelled download: remove it and its
+				// sidecars so it neither plays nor occupies space.
+				unlink(full);
+				char side[560];
+				amp_cache_sidecar(full, ".done", side, sizeof(side));
+				unlink(side);
+				amp_cache_sidecar(full, ".idx", side, sizeof(side));
+				unlink(side);
+				continue;
+			}
+			total += bytes;
+			continue;
+		}
+		total += bytes;
+		if (entries && count < AMP_CACHE_MAX_ENTRIES && !protected && !growing) {
+			amp_cache_entry_t *e = &entries[count++];
+			snprintf(e->path, sizeof(e->path), "%.539s", full);
+			amp_cache_sidecar(full, ".done", e->done, sizeof(e->done));
+			amp_cache_sidecar(full, ".idx", e->idx, sizeof(e->idx));
+			e->bytes = bytes;
+			e->mtime = stbuf.st_mtime;
+		}
+	}
+	closedir(d);
+
+	bool within = cap <= 0 || total + need_bytes <= cap;
+	bool free_ok = !have_free || free_bytes >= (long long)need_bytes + AMP_CACHE_MIN_FREE;
+	if (entries && !(within && free_ok)) {
+		qsort(entries, (size_t)count, sizeof(*entries), amp_cache_entry_cmp);
+		for (int i = 0; i < count && !(within && free_ok); i++) {
+			amp_cache_entry_t *e = &entries[i];
+			if (unlink(e->path) == 0) {
+				total -= e->bytes;
+				if (have_free) {
+					free_bytes += e->bytes;
+				}
+			}
+			unlink(e->done);
+			unlink(e->idx);
+			within = cap <= 0 || total + need_bytes <= cap;
+			free_ok = !have_free || free_bytes >= (long long)need_bytes + AMP_CACHE_MIN_FREE;
+		}
+	}
+	free(entries);
+	return within && free_ok;
+}
+
+static void amp_be64_put(uint8_t *p, uint64_t v) {
+	for (int i = 7; i >= 0; i--) {
+		p[i] = (uint8_t)(v & 0xffu);
+		v >>= 8;
+	}
+}
+
+static uint64_t amp_be64_get(const uint8_t *p) {
+	uint64_t v = 0;
+	for (int i = 0; i < 8; i++) {
+		v = (v << 8) | (uint64_t)p[i];
+	}
+	return v;
+}
+
+static void amp_cache_write_index(const amp_source_t *st) {
+	if (!st || !st->file_path[0] || !st->cache_persist || !st->cache_eligible ||
+		st->slot_index < 0 || st->slot_index >= 2) {
+		return;
+	}
+	char idx_path[540];
+	amp_cache_sidecar(st->file_path, ".idx", idx_path, sizeof(idx_path));
+	int count = 0;
+	amp_seek_point_t *copy = NULL;
+	pthread_mutex_lock(&info_lock);
+	count = slot_seek_count[st->slot_index];
+	if (count > 0 && slot_seek_points[st->slot_index]) {
+		copy = malloc((size_t)count * sizeof(*copy));
+		if (copy) {
+			memcpy(copy, slot_seek_points[st->slot_index], (size_t)count * sizeof(*copy));
+		} else {
+			count = 0;
+		}
+	} else {
+		count = 0;
+	}
+	pthread_mutex_unlock(&info_lock);
+	if (count <= 0 || !copy) {
+		free(copy);
+		unlink(idx_path);
+		return;
+	}
+	FILE *f = fopen(idx_path, "wb");
+	if (!f) {
+		free(copy);
+		return;
+	}
+	bool ok = fwrite(AMP_CACHE_IDX_MAGIC, 1, 8, f) == 8;
+	uint8_t buf[16];
+	if (ok) {
+		amp_be64_put(buf, (uint64_t)count);
+		ok = fwrite(buf, 1, 8, f) == 8;
+	}
+	for (int i = 0; ok && i < count; i++) {
+		amp_be64_put(buf, copy[i].frame);
+		amp_be64_put(buf + 8, (uint64_t)copy[i].offset);
+		ok = fwrite(buf, 1, 16, f) == 16;
+	}
+	if (fflush(f) != 0) {
+		ok = false;
+	}
+	fclose(f);
+	free(copy);
+	if (!ok) {
+		unlink(idx_path);
+	}
+}
+
+static amp_seek_point_t *amp_cache_load_index(const char *amp_path, int *count_out) {
+	if (count_out) {
+		*count_out = 0;
+	}
+	char idx_path[540];
+	amp_cache_sidecar(amp_path, ".idx", idx_path, sizeof(idx_path));
+	FILE *f = fopen(idx_path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	char magic[8];
+	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
+		memcmp(magic, AMP_CACHE_IDX_MAGIC, sizeof(magic)) != 0) {
+		fclose(f);
+		return NULL;
+	}
+	uint8_t buf[16];
+	if (fread(buf, 1, 8, f) != 8) {
+		fclose(f);
+		return NULL;
+	}
+	uint64_t count = amp_be64_get(buf);
+	if (count == 0 || count > 65536) {
+		fclose(f);
+		return NULL;
+	}
+	amp_seek_point_t *points = calloc((size_t)count, sizeof(*points));
+	if (!points) {
+		fclose(f);
+		return NULL;
+	}
+	for (uint64_t i = 0; i < count; i++) {
+		if (fread(buf, 1, 16, f) != 16) {
+			free(points);
+			fclose(f);
+			return NULL;
+		}
+		points[i].frame = amp_be64_get(buf);
+		points[i].offset = (long)amp_be64_get(buf + 8);
+	}
+	fclose(f);
+	if (count_out) {
+		*count_out = (int)count;
+	}
+	return points;
+}
+
+// Called at the clean end of a cached producer, before EOF is published: make
+// the audio durable, write the seek sidecar, then mark the entry complete.
+static void amp_cache_finalize_source(amp_source_t *st) {
+	if (!st || !st->cache_persist || !st->cache_eligible || !st->out || !st->file_path[0]) {
+		return;
+	}
+	if (fflush(st->out) != 0) {
+		return;
+	}
+	(void)fsync(fileno(st->out));
+	amp_cache_write_index(st);
+	char done[540];
+	amp_cache_sidecar(st->file_path, ".done", done, sizeof(done));
+	FILE *f = fopen(done, "wb");
+	if (!f) {
+		return;
+	}
+	bool ok = fwrite("ok\n", 1, 3, f) == 3 && fflush(f) == 0;
+	(void)fsync(fileno(f));
+	if (fclose(f) != 0) {
+		ok = false;
+	}
+	if (!ok) {
+		unlink(done);
+		return;
+	}
+	// Keep the card bounded even after a track completes; current and queued
+	// tracks are in the protected list, so only older entries can go.
+	(void)amp_cache_make_room(st, 0);
+}
+
+static bool amp_cache_sweep_dir(const char *dir) {
+	if (!dir || !dir[0]) {
+		return false;
+	}
+	DIR *d = opendir(dir);
+	if (!d) {
+		return false;
+	}
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		const char *name = de->d_name;
+		char full[600];
+		if (snprintf(full, sizeof(full), "%s/%s", dir, name) >= (int)sizeof(full)) {
+			continue;
+		}
+		if (strncmp(name, "ampstream-", 10) == 0) {
+			unlink(full);
+			continue;
+		}
+		if (strcmp(name, "ampresume.tmp") == 0) {
+			unlink(full);
+			continue;
+		}
+		size_t nlen = strlen(name);
+		if (strncmp(name, AMP_CACHE_PREFIX, strlen(AMP_CACHE_PREFIX)) == 0 && nlen > 4 &&
+			strcmp(name + nlen - 4, ".amp") == 0) {
+			if (!amp_cache_complete(full, NULL)) {
+				unlink(full);
+				char side[560];
+				amp_cache_sidecar(full, ".done", side, sizeof(side));
+				unlink(side);
+				amp_cache_sidecar(full, ".idx", side, sizeof(side));
+				unlink(side);
+			}
+		}
+	}
+	rewinddir(d);
+	while ((de = readdir(d)) != NULL) {
+		const char *name = de->d_name;
+		size_t nlen = strlen(name);
+		if (strncmp(name, AMP_CACHE_PREFIX, strlen(AMP_CACHE_PREFIX)) != 0) {
+			continue;
+		}
+		const char *suffix = NULL;
+		if (nlen > 5 && strcmp(name + nlen - 5, ".done") == 0) {
+			suffix = ".done";
+		} else if (nlen > 4 && strcmp(name + nlen - 4, ".idx") == 0) {
+			suffix = ".idx";
+		}
+		if (!suffix) {
+			continue;
+		}
+		char amp_name[600];
+		snprintf(amp_name, sizeof(amp_name), "%.500s", name);
+		size_t alen = strlen(amp_name);
+		if (alen <= strlen(suffix)) {
+			continue;
+		}
+		amp_name[alen - strlen(suffix)] = '\0';
+		char amp_path[700];
+		snprintf(amp_path, sizeof(amp_path), "%s/%s", dir, amp_name);
+		struct stat st;
+		if (stat(amp_path, &st) != 0 || !amp_cache_complete(amp_path, NULL)) {
+			char side[700];
+			snprintf(side, sizeof(side), "%s/%s", dir, name);
+			unlink(side);
+		}
+	}
+	closedir(d);
+	return true;
+}
 
 // Cache root: the card when one is mounted, then the writable data partition,
 // then /tmp for host tests. The directory is created lazily.
@@ -1277,10 +1851,18 @@ static bool amp_cache_path(const char *amp_path, unsigned sequence, char *out, s
 		snprintf(candidate, sizeof(candidate), "%.700s/.local/applemusic-cache", roots[r]);
 		char probe[820];
 		snprintf(probe, sizeof(probe), "%.810s/x", candidate);
-		if (amp_dir_ensure(probe)) {
-			snprintf(dir, sizeof(dir), "%s", candidate);
-			break;
+		if (!amp_dir_ensure(probe)) {
+			continue;
 		}
+		// Prefer a root with room for a working stream; a full card falls
+		// through to the writable data partition instead of failing mid-track.
+		long long free_bytes = 0;
+		if (r < root_count - 1 && amp_cache_free_bytes(candidate, &free_bytes) &&
+			free_bytes < (16LL * 1024LL * 1024LL)) {
+			continue;
+		}
+		snprintf(dir, sizeof(dir), "%s", candidate);
+		break;
 	}
 	if (!dir[0]) {
 		out[0] = '\0';
@@ -1304,24 +1886,17 @@ static void amp_cache_sweep_once(void) {
 	char dir[800];
 	if (root && root[0]) {
 		snprintf(dir, sizeof(dir), "%.700s/.local/applemusic-cache", root);
-	} else if (access("/usr/data", W_OK) == 0) {
-		snprintf(dir, sizeof(dir), "/usr/data/.local/applemusic-cache");
-	} else {
-		snprintf(dir, sizeof(dir), "/tmp/.local/applemusic-cache");
-	}
-	DIR *d = opendir(dir);
-	if (!d) {
-		return;
-	}
-	struct dirent *de;
-	while ((de = readdir(d)) != NULL) {
-		if (strncmp(de->d_name, "ampstream-", 10) == 0) {
-			char path[1024];
-			snprintf(path, sizeof(path), "%.800s/%.200s", dir, de->d_name);
-			unlink(path);
+		amp_cache_sweep_dir(dir);
+		if (!amp_card_ready()) {
+			return;
 		}
 	}
-	closedir(d);
+	if (access("/usr/data", W_OK) == 0) {
+		amp_cache_sweep_dir("/usr/data/.local/applemusic-cache");
+	}
+	if (!root || !root[0]) {
+		amp_cache_sweep_dir("/tmp/.local/applemusic-cache");
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,7 +1919,10 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	st->start_measured = false;
 	st->have_plan = false;
 	st->suppress_slow_cb = st->has_start_seek;
-	snprintf(st->scratch_path, sizeof(st->scratch_path), "%.500s.seg", st->file_path);
+	if (st->has_start_seek || !ampstream_cache_active() || !amp_cache_is_path(st->file_path)) {
+		st->cache_persist = false;
+		st->cache_eligible = false;
+	}
 	st->text = malloc(AMP_TEXT_SIZE);
 	st->concat = malloc(AMP_EMIT_SIZE);
 	st->emit = malloc(AMP_EMIT_SIZE);
@@ -1461,6 +2039,31 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	}
 	// Open the local growing file before publishing the codec: the decoder
 	// waits on slot_file_ready and then reads this exact header/framing.
+	if (st->cache_persist) {
+		long need = st->have_plan && st->total_est > AMP_FILE_HEADER_SIZE ? st->total_est
+																	   : (1024L * 1024L);
+		if (!amp_cache_make_room(st, need)) {
+			char fallback[512] = "";
+			if (!amp_cache_path(st->amp_path, st->temp_seq, fallback, sizeof(fallback))) {
+				snprintf(error, error_size, "amp_cache_unavailable");
+				return false;
+			}
+			snprintf(st->file_path, sizeof(st->file_path), "%s", fallback);
+			if (st->slot_index >= 0 && st->slot_index < 2) {
+				pthread_mutex_lock(&info_lock);
+				if (slot_source_token[st->slot_index] == st->source_token) {
+					snprintf(slot_file_path[st->slot_index], sizeof(slot_file_path[st->slot_index]), "%s",
+							 fallback);
+				}
+				pthread_mutex_unlock(&info_lock);
+			}
+			st->cache_persist = false;
+			st->cache_eligible = false;
+		} else {
+			amp_cache_remove_markers(st->file_path);
+		}
+	}
+	snprintf(st->scratch_path, sizeof(st->scratch_path), "%.500s.seg", st->file_path);
 	st->out = fopen(st->file_path, "wb");
 	if (!st->out) {
 		snprintf(error, error_size, "amp_cache_open_failed");
@@ -1489,9 +2092,10 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (!have_est) {
 		st->start_reserve = AMP_FILE_PRIME_BYTES;
 	}
-	st->pace_bytes = (size_t)AMP_PACE_MAX;
+	st->pace_bytes = st->cache_persist ? 0 : (size_t)AMP_PACE_MAX;
 	st->started_ms = amp_now_ms();
-	if (have_est && st->list.total_duration > 0.5 && total_est > AMP_FILE_HEADER_SIZE) {
+	if (!st->cache_persist && have_est && st->list.total_duration > 0.5 &&
+		total_est > AMP_FILE_HEADER_SIZE) {
 		st->pace_bytes = (size_t)AMP_PACE_MIN;
 		st->bytes_per_sec = (double)(total_est - AMP_FILE_HEADER_SIZE) / st->list.total_duration;
 		double ahead = st->bytes_per_sec * AMP_PACE_SECONDS;
@@ -1502,7 +2106,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		}
 		st->pace_bytes = (size_t)ahead;
 	}
-	if ((long)st->pace_bytes < st->start_reserve) {
+	if (!st->cache_persist && (long)st->pace_bytes < st->start_reserve) {
 		st->pace_bytes = (size_t)st->start_reserve;
 		if (st->pace_bytes > (size_t)AMP_PACE_MAX) {
 			st->pace_bytes = (size_t)AMP_PACE_MAX;
@@ -1684,6 +2288,15 @@ static int amp_source_do_jump(amp_source_t *st, streambridge_source_t *src, char
 			amp_jump_ack(st, epoch);
 			return -1;
 		}
+		if (st->cache_persist || st->cache_eligible) {
+			// A seek jump rewrites the local file from the target onward, so
+			// it is no longer the complete track a persistent cache entry
+			// promises. Drop the entry and let this stream play the rewritten
+			// partial file at the ordinary streaming pace.
+			amp_cache_remove_markers(st->file_path);
+			st->cache_persist = false;
+			st->cache_eligible = false;
+		}
 		if (!st->out || fflush(st->out) != 0 || fseek(st->out, 0, SEEK_SET) != 0 ||
 			ftruncate(fileno(st->out), AMP_FILE_HEADER_SIZE) != 0) {
 			snprintf(error, error_size, "amp_disk_write_failed");
@@ -1734,6 +2347,12 @@ static int amp_source_do_jump(amp_source_t *st, streambridge_source_t *src, char
 // Called on the producer thread; sleeps between 50 ms cancellation checks.
 static bool producer_pace(amp_source_t *st, streambridge_source_t *src, char *error,
 						  size_t error_size) {
+	if (st->cache_persist) {
+		// Cache-while-playing is filling the persistent card copy so the
+		// current track and the next one or two stay playable offline: let it
+		// reach the end instead of stopping at the 15 s streaming window.
+		return true;
+	}
 	if (!st->pace_bytes || st->slot_index < 0 || st->slot_index >= 2) {
 		return true;
 	}
@@ -1887,6 +2506,9 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 			if (!amp_flush_visible(st, error, error_size)) {
 				return -1;
 			}
+			if (st->cache_persist && st->cache_eligible) {
+				amp_cache_finalize_source(st);
+			}
 			growfile_finish(st->file_path, true);
 			st->file_finished = true;
 			return 0; // clean end of stream
@@ -1977,6 +2599,8 @@ static void amp_restart_from_close(amp_source_t *old, uint64_t target, unsigned 
 	st->bridge = old->bridge;
 	snprintf(st->file_path, sizeof(st->file_path), "%s", old->file_path);
 	snprintf(st->adam_id, sizeof(st->adam_id), "%s", old->adam_id);
+	st->cache_persist = false;
+	st->cache_eligible = false;
 	st->has_start_seek = true;
 	st->start_seek_frame = target;
 	st->start_seek_epoch = epoch;
@@ -2079,7 +2703,17 @@ static void clear_slot_locked(int i) {
 	__atomic_store_n(&slot_consumed[i], 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&slot_prefetching[i], 0, __ATOMIC_RELAXED);
 	if (file[0]) {
-		unlink(file);
+		// A completed persistent cache entry belongs to the card cache even
+		// after its playback slot is released; an incomplete one (or any old
+		// temporary ampstream file) goes away with the slot.
+		if (amp_cache_is_path(file) && amp_cache_marker_exists(file, ".done")) {
+			// keep .amp, .done and .idx
+		} else {
+			unlink(file);
+			if (amp_cache_is_path(file)) {
+				amp_cache_remove_markers(file);
+			}
+		}
 	}
 }
 
@@ -2267,6 +2901,114 @@ unsigned ampstream_generation(void) {
 	return generation;
 }
 
+static bool amp_cached_source_open(streambridge_source_t *src, char *error, size_t error_size) {
+	(void)src;
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	return true;
+}
+
+static long amp_cached_source_read(streambridge_source_t *src, void *out, size_t bytes, char *error,
+								   size_t error_size) {
+	(void)src;
+	(void)out;
+	(void)bytes;
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	return 0; // already complete: the decoder reads the cached file directly
+}
+
+static void amp_cached_source_close(streambridge_source_t *src) { (void)src; }
+
+static const streambridge_source_ops_t amp_cached_source_ops = {
+	.open = amp_cached_source_open, .read = amp_cached_source_read, .close = amp_cached_source_close};
+
+// Caller holds `lock`. Records every cache entry that must not be evicted
+// while the new source is opening: the target itself, the slots currently in
+// use, and the cache entries for the next couple of queue entries.
+static void amp_cache_build_protect_locked(amp_source_t *st, const char *own) {
+	st->protect_count = 0;
+	amp_cache_add_protected(st, own);
+	char active[2][512] = {{0}};
+	pthread_mutex_lock(&info_lock);
+	for (int i = 0; i < 2; i++) {
+		snprintf(active[i], sizeof(active[i]), "%.511s", slot_file_path[i]);
+	}
+	pthread_mutex_unlock(&info_lock);
+	for (int i = 0; i < 2; i++) {
+		amp_cache_add_protected(st, active[i]);
+	}
+	for (int i = 0; i < 2; i++) {
+		if (!slots[i].path[0]) {
+			continue;
+		}
+		int idx = index_of(slots[i].path);
+		if (idx < 0) {
+			continue;
+		}
+		for (int k = 0; k < 3 && idx + k < queue_count; k++) {
+			char path[512];
+			if (amp_cache_song_path(&queue[idx + k].song, path, sizeof(path))) {
+				amp_cache_add_protected(st, path);
+			}
+		}
+	}
+}
+
+// Caller holds `lock` and has chosen an empty free slot. Publishes a completed
+// cache entry as a ready slot with a synthetic completed bridge, so every
+// existing state/file/lease path works without touching the network.
+static int choose_cached_slot_locked(const char *path, const char *cache_path, const ampstream_info_t *info,
+									 int free_slot, bool prefetch) {
+	if (slots[free_slot].path[0]) {
+		streambridge_cancel(slots[free_slot].bridge);
+		clear_slot_locked(free_slot);
+	}
+	int point_count = 0;
+	amp_seek_point_t *points = amp_cache_load_index(cache_path, &point_count);
+	(void)utime(cache_path, NULL); // the eviction order is least recently used
+	pthread_mutex_lock(&info_lock);
+	amp_slot_meta_reset_locked(free_slot);
+	slot_info[free_slot] = *info;
+	slot_info_ready[free_slot] = true;
+	snprintf(slot_file_path[free_slot], sizeof(slot_file_path[free_slot]), "%s", cache_path);
+	slot_file_ready[free_slot] = true;
+	slot_file_epoch[free_slot]++;
+	slot_source_token[free_slot] = 0;
+	slot_start_reserve[free_slot] = 0;
+	slot_net_bps[free_slot] = 0.0;
+	slot_track_bps[free_slot] = 0.0;
+	slot_total_duration[free_slot] = 0.0;
+	if (points && point_count > 0) {
+		slot_seek_points[free_slot] = points;
+		slot_seek_count[free_slot] = point_count;
+		slot_seek_cap[free_slot] = point_count;
+		slot_produced_frame[free_slot] = points[point_count - 1].frame;
+		points = NULL;
+	}
+	pthread_mutex_unlock(&info_lock);
+	free(points);
+	__atomic_store_n(&slot_consumed[free_slot], 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&slot_prefetching[free_slot], prefetch ? 1 : 0, __ATOMIC_RELAXED);
+	snprintf(slots[free_slot].path, sizeof(slots[free_slot].path), "%s", path);
+	slots[free_slot].error_reported = false;
+	if (!streambridge_start_source(slots[free_slot].bridge, &amp_cached_source_ops, NULL, 0, false)) {
+		pthread_mutex_lock(&info_lock);
+		amp_slot_meta_reset_locked(free_slot);
+		slot_file_path[free_slot][0] = '\0';
+		slot_file_ready[free_slot] = false;
+		slot_info_ready[free_slot] = false;
+		pthread_mutex_unlock(&info_lock);
+		slots[free_slot].path[0] = '\0';
+		__atomic_store_n(&slot_prefetching[free_slot], 0, __ATOMIC_RELAXED);
+		snprintf(last_error, sizeof(last_error), "amp_stream_failed");
+		return -1;
+	}
+	return free_slot;
+}
+
 static int choose_slot(const char *path, bool prefetch) {
 	int index = index_of(path);
 	if (index < 0) {
@@ -2302,17 +3044,37 @@ static int choose_slot(const char *path, bool prefetch) {
 	if (free_slot < 0) {
 		return -1;
 	}
+	if (slots[free_slot].path[0]) {
+		streambridge_cancel(slots[free_slot].bridge);
+		clear_slot_locked(free_slot);
+	}
+
+	char cache_path[512] = "";
+	ampstream_info_t cache_info;
+	bool cache_ok = ampstream_cache_active() &&
+					amp_cache_song_path(&queue[index].song, cache_path, sizeof(cache_path));
+	if (cache_ok && amp_cache_complete(cache_path, &cache_info)) {
+		return choose_cached_slot_locked(path, cache_path, &cache_info, free_slot, prefetch);
+	}
+
 	amp_source_t *st = calloc(1, sizeof(*st));
 	if (!st) {
 		snprintf(last_error, sizeof(last_error), "amp_out_of_memory");
 		return -1;
 	}
 	st->slot_index = free_slot;
+	snprintf(st->amp_path, sizeof(st->amp_path), "%s", path);
 	unsigned seq = ++file_seq;
 	if (!seq) {
 		seq = ++file_seq;
 	}
-	if (!amp_cache_path(path, seq, st->file_path, sizeof(st->file_path))) {
+	st->temp_seq = seq;
+	if (cache_ok) {
+		snprintf(st->file_path, sizeof(st->file_path), "%s", cache_path);
+		st->cache_persist = true;
+		st->cache_eligible = true;
+		amp_cache_build_protect_locked(st, st->file_path);
+	} else if (!amp_cache_path(path, seq, st->file_path, sizeof(st->file_path))) {
 		free(st);
 		snprintf(last_error, sizeof(last_error), "amp_cache_unavailable");
 		return -1;
@@ -2437,6 +3199,129 @@ void ampstream_prefetch(const char *path) {
 		}
 	}
 	choose_slot(path, true);
+	pthread_mutex_unlock(&lock);
+}
+
+// One background card prefetch at a time, only once the playing track's own
+// producer has reached the end of its cache file. The next two queue entries
+// are considered in order; an entry already complete is skipped, and the first
+// missing one is downloaded into the spare slot. A failed attempt is retried
+// only after a quiet period so going offline does not turn into a connection
+// attempt twice a second while the cached track keeps playing.
+static long cache_prefetch_failed_ms;
+static char cache_prefetch_failed_path[512];
+
+void ampstream_cache_tick(void) {
+	if (!ampstream_cache_active()) {
+		return;
+	}
+	pthread_mutex_lock(&lock);
+	if (!queue || queue_count <= 0 || !queue_generation) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	int base = -1;
+	if (wanted_slot >= 0 && slots[wanted_slot].path[0]) {
+		base = wanted_slot;
+	}
+	if (base < 0) {
+		for (int i = 0; i < 2; i++) {
+			if (slots[i].leased && slots[i].path[0]) {
+				base = i;
+				break;
+			}
+		}
+	}
+	if (base < 0) {
+		for (int i = 0; i < 2; i++) {
+			if (slots[i].path[0]) {
+				base = i;
+				break;
+			}
+		}
+	}
+	if (base < 0) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	int cur = index_of(slots[base].path);
+	if (cur < 0 || cur + 1 >= queue_count) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	streambridge_state_t base_state;
+	streambridge_state(slots[base].bridge, &base_state);
+	if (!base_state.eof) {
+		// Playing track still downloading, failed, or being cancelled: do not
+		// start a second stream yet.
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+
+	bool failed_upcoming = false;
+	char failed_path[AMP_PATH_MAX] = "";
+	for (int i = 0; i < 2; i++) {
+		if (i == base || !slots[i].path[0] || slots[i].leased) {
+			continue;
+		}
+		int idx = index_of(slots[i].path);
+		streambridge_state_t state;
+		streambridge_state(slots[i].bridge, &state);
+		if (idx > cur && idx <= cur + 2) {
+			if (!state.eof && !state.failed && !state.canceled) {
+				// A spare is already warming an upcoming track in the background.
+				pthread_mutex_unlock(&lock);
+				return;
+			}
+			if (state.failed && !state.canceled) {
+				failed_upcoming = true;
+				snprintf(failed_path, sizeof(failed_path), "%s", slots[i].path);
+			}
+		}
+		streambridge_cancel(slots[i].bridge);
+		clear_slot_locked(i);
+		if (failed_upcoming) {
+			break;
+		}
+	}
+	if (failed_upcoming) {
+		snprintf(cache_prefetch_failed_path, sizeof(cache_prefetch_failed_path), "%s", failed_path);
+		cache_prefetch_failed_ms = amp_now_ms();
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	for (int step = 1; step <= 2 && cur + step < queue_count; step++) {
+		int idx = cur + step;
+		char cache_path[512];
+		if (!amp_cache_song_path(&queue[idx].song, cache_path, sizeof(cache_path))) {
+			continue;
+		}
+		if (amp_cache_complete(cache_path, NULL)) {
+			continue;
+		}
+		char path[AMP_PATH_MAX];
+		snprintf(path, sizeof(path), "amp://%u/%u.aac", queue_generation, queue[idx].id);
+		long now = amp_now_ms();
+		if (cache_prefetch_failed_path[0] && strcmp(cache_prefetch_failed_path, path) == 0 &&
+			now - cache_prefetch_failed_ms >= 0 && now - cache_prefetch_failed_ms < 15000) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+		bool free_slot = false;
+		for (int i = 0; i < 2; i++) {
+			if (i != base && !slots[i].leased && !slots[i].path[0]) {
+				free_slot = true;
+				break;
+			}
+		}
+		if (!free_slot) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+		choose_slot(path, true);
+		pthread_mutex_unlock(&lock);
+		return;
+	}
 	pthread_mutex_unlock(&lock);
 }
 
@@ -2965,6 +3850,8 @@ bool ampstream_file_request_seek(ampstream_file_t *file, uint64_t frame) {
 		st->bridge = file->bridge;
 		snprintf(st->file_path, sizeof(st->file_path), "%s", file->file_path);
 		snprintf(st->adam_id, sizeof(st->adam_id), "%.31s", song_play_id(&song));
+		st->cache_persist = false;
+		st->cache_eligible = false;
 		st->has_start_seek = true;
 		st->start_seek_frame = frame;
 		st->start_seek_epoch = epoch;
@@ -3112,6 +3999,321 @@ bool ampstream_song_for(const char *path, ampapi_song_t *out) {
 	}
 	pthread_mutex_unlock(&lock);
 	return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Resume position across a shutdown or reboot
+// ---------------------------------------------------------------------------
+
+static pthread_mutex_t resume_lock = PTHREAD_MUTEX_INITIALIZER;
+static char resume_last_file[512];
+static bool resume_last_active;
+static double resume_last_pos = -1.0;
+static long resume_last_write_ms;
+static long resume_stopped_since;
+static bool resume_non_amp_cleared;
+
+static bool amp_state_dir_path(char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	const char *roots[3];
+	int count = 0;
+	if (amp_card_ready()) {
+		roots[count++] = storage_sd_root();
+	}
+	if (access("/usr/data", W_OK) == 0) {
+		roots[count++] = "/usr/data";
+	}
+	roots[count++] = "/tmp";
+	for (int i = 0; i < count; i++) {
+		if (!roots[i] || !roots[i][0]) {
+			continue;
+		}
+		char dir[800];
+		if (snprintf(dir, sizeof(dir), "%.700s/.local/applemusic-cache", roots[i]) >= (int)sizeof(dir)) {
+			continue;
+		}
+		char probe[820];
+		snprintf(probe, sizeof(probe), "%.810s/x", dir);
+		if (amp_dir_ensure(probe)) {
+			snprintf(out, out_size, "%s", dir);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool amp_resume_path(char *out, size_t out_size) {
+	char dir[800];
+	if (!amp_state_dir_path(dir, sizeof(dir))) {
+		return false;
+	}
+	int n = snprintf(out, out_size, "%s/ampresume.bin", dir);
+	return n > 0 && (size_t)n < out_size;
+}
+
+static void amp_le32_put(uint8_t *p, uint32_t v) {
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t amp_le32_get(const uint8_t *p) {
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool amp_resume_write_blob(FILE *f, const char *s) {
+	size_t len = s ? strlen(s) : 0;
+	if (len > 65535) {
+		len = 65535;
+	}
+	uint8_t b[2] = {(uint8_t)(len & 0xffu), (uint8_t)((len >> 8) & 0xffu)};
+	return fwrite(b, 1, 2, f) == 2 && (len == 0 || fwrite(s, 1, len, f) == len);
+}
+
+static bool amp_resume_read_blob(FILE *f, char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	uint8_t b[2];
+	if (fread(b, 1, 2, f) != 2) {
+		return false;
+	}
+	size_t len = (size_t)b[0] | ((size_t)b[1] << 8);
+	if (len >= out_size) {
+		return false;
+	}
+	if (len > 0 && fread(out, 1, len, f) != len) {
+		return false;
+	}
+	out[len] = '\0';
+	return true;
+}
+
+static void amp_resume_remove_file(void) {
+	char path[900];
+	if (!amp_resume_path(path, sizeof(path))) {
+		return;
+	}
+	unlink(path);
+	char tmp[920];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	unlink(tmp);
+}
+
+static bool amp_resume_save(const ampapi_song_t *song, double position, double total) {
+	if (!song || !song_play_id(song)[0]) {
+		return false;
+	}
+	char path[900];
+	if (!amp_resume_path(path, sizeof(path))) {
+		return false;
+	}
+	char tmp[920];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *f = fopen(tmp, "wb");
+	if (!f) {
+		return false;
+	}
+	if (position < 0.0) {
+		position = 0.0;
+	}
+	double total_secs = total > 0.0 ? total : (double)song->duration_ms / 1000.0;
+	if (total_secs > 0.0 && position > total_secs) {
+		position = total_secs;
+	}
+	uint32_t pos_ms = position > 4294967.0 ? 0xffffffffu : (uint32_t)(position * 1000.0 + 0.5);
+	uint32_t total_ms = total_secs <= 0.0 ? 0u
+						: total_secs > 4294967.0 ? 0xffffffffu
+												 : (uint32_t)(total_secs * 1000.0 + 0.5);
+	uint8_t header[20];
+	memcpy(header, AMP_CACHE_RESUME_MAGIC, 8);
+	amp_le32_put(header + 8, AMP_CACHE_RESUME_VERSION);
+	amp_le32_put(header + 12, pos_ms);
+	amp_le32_put(header + 16, total_ms);
+	bool ok = fwrite(header, 1, sizeof(header), f) == sizeof(header);
+	ok = ok && amp_resume_write_blob(f, song->id);
+	ok = ok && amp_resume_write_blob(f, song->play_id);
+	ok = ok && amp_resume_write_blob(f, song->album_id);
+	ok = ok && amp_resume_write_blob(f, song->title);
+	ok = ok && amp_resume_write_blob(f, song->artist);
+	ok = ok && amp_resume_write_blob(f, song->album);
+	ok = ok && amp_resume_write_blob(f, song->artwork);
+	ok = ok && amp_resume_write_blob(f, song->preview);
+	if (ok && (fflush(f) != 0 || fsync(fileno(f)) != 0)) {
+		ok = false;
+	}
+	if (fclose(f) != 0) {
+		ok = false;
+	}
+	if (!ok) {
+		unlink(tmp);
+		return false;
+	}
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+static bool amp_resume_load(ampapi_song_t *song, double *position, double *duration) {
+	char path[900];
+	if (!amp_resume_path(path, sizeof(path))) {
+		return false;
+	}
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return false;
+	}
+	uint8_t header[20];
+	bool ok = fread(header, 1, sizeof(header), f) == sizeof(header) &&
+			  memcmp(header, AMP_CACHE_RESUME_MAGIC, 8) == 0 &&
+			  amp_le32_get(header + 8) == AMP_CACHE_RESUME_VERSION;
+	ampapi_song_t tmp;
+	memset(&tmp, 0, sizeof(tmp));
+	if (ok) {
+		ok = amp_resume_read_blob(f, tmp.id, sizeof(tmp.id)) &&
+			 amp_resume_read_blob(f, tmp.play_id, sizeof(tmp.play_id)) &&
+			 amp_resume_read_blob(f, tmp.album_id, sizeof(tmp.album_id)) &&
+			 amp_resume_read_blob(f, tmp.title, sizeof(tmp.title)) &&
+			 amp_resume_read_blob(f, tmp.artist, sizeof(tmp.artist)) &&
+			 amp_resume_read_blob(f, tmp.album, sizeof(tmp.album)) &&
+			 amp_resume_read_blob(f, tmp.artwork, sizeof(tmp.artwork)) &&
+			 amp_resume_read_blob(f, tmp.preview, sizeof(tmp.preview));
+	}
+	fclose(f);
+	if (!ok || !song_play_id(&tmp)[0]) {
+		unlink(path);
+		return false;
+	}
+	uint32_t pos_ms = amp_le32_get(header + 12);
+	uint32_t total_ms = amp_le32_get(header + 16);
+	if (pos_ms < 1000 || (total_ms > 0 && pos_ms >= total_ms)) {
+		unlink(path);
+		return false;
+	}
+	tmp.duration_ms = (int)(total_ms > 0 ? total_ms : (uint32_t)tmp.duration_ms);
+	if (song) {
+		*song = tmp;
+	}
+	if (position) {
+		*position = (double)pos_ms / 1000.0;
+	}
+	if (duration) {
+		*duration = total_ms > 0 ? (double)total_ms / 1000.0 : (double)tmp.duration_ms / 1000.0;
+	}
+	return true;
+}
+
+void ampstream_resume_note(const char *file, bool active, double position, double total, bool flush) {
+	pthread_mutex_lock(&resume_lock);
+	if (!file || !file[0]) {
+		pthread_mutex_unlock(&resume_lock);
+		return; // nothing loaded: keep whatever was saved before this boot
+	}
+	if (!ampstream_owns(file)) {
+		if (!resume_non_amp_cleared) {
+			amp_resume_remove_file();
+			resume_non_amp_cleared = true;
+		}
+		resume_last_file[0] = '\0';
+		resume_last_active = false;
+		resume_last_pos = -1.0;
+		resume_stopped_since = 0;
+		pthread_mutex_unlock(&resume_lock);
+		return;
+	}
+	resume_non_amp_cleared = false;
+	if (!active) {
+		if (flush) {
+			amp_resume_remove_file();
+			resume_last_file[0] = '\0';
+			resume_last_pos = -1.0;
+			resume_stopped_since = 0;
+		} else {
+			long now = amp_now_ms();
+			if (resume_stopped_since == 0) {
+				resume_stopped_since = now ? now : 1;
+			} else if (now - resume_stopped_since >= 3000) {
+				amp_resume_remove_file();
+				resume_last_file[0] = '\0';
+				resume_last_pos = -1.0;
+				resume_stopped_since = 0;
+			}
+		}
+		resume_last_active = false;
+		pthread_mutex_unlock(&resume_lock);
+		return;
+	}
+	resume_stopped_since = 0;
+	ampapi_song_t song;
+	if (!ampstream_song_for(file, &song)) {
+		pthread_mutex_unlock(&resume_lock);
+		return;
+	}
+	long now = amp_now_ms();
+	bool changed = strcmp(file, resume_last_file) != 0 || !resume_last_active;
+	if (changed) {
+		snprintf(resume_last_file, sizeof(resume_last_file), "%s", file);
+		resume_last_active = true;
+		resume_last_pos = -1.0;
+		resume_last_write_ms = 0;
+		if (position < 1.0) {
+			// A new track has only just begun: drop the previous track's saved
+			// position rather than offering to resume the wrong song.
+			amp_resume_remove_file();
+			resume_last_pos = position;
+			pthread_mutex_unlock(&resume_lock);
+			return;
+		}
+	}
+	if (position < 1.0) {
+		if (flush) {
+			amp_resume_remove_file();
+			resume_last_pos = position;
+			resume_last_write_ms = now;
+		}
+		pthread_mutex_unlock(&resume_lock);
+		return;
+	}
+	double moved = position - resume_last_pos;
+	if (moved < 0) {
+		moved = -moved;
+	}
+	bool due = flush || resume_last_pos < 0.0 || moved >= 2.0 || now - resume_last_write_ms >= 5000;
+	if (due) {
+		double duration = total > 0.0 ? total : (double)song.duration_ms / 1000.0;
+		if (duration <= 0.0 || position < duration - 1.0) {
+			if (amp_resume_save(&song, position, duration)) {
+				resume_last_pos = position;
+				resume_last_write_ms = now;
+			}
+		}
+	}
+	pthread_mutex_unlock(&resume_lock);
+}
+
+bool ampstream_resume_peek(ampapi_song_t *song, double *position, double *duration) {
+	pthread_mutex_lock(&resume_lock);
+	bool ok = amp_resume_load(song, position, duration);
+	pthread_mutex_unlock(&resume_lock);
+	return ok;
+}
+
+void ampstream_resume_clear(void) {
+	pthread_mutex_lock(&resume_lock);
+	amp_resume_remove_file();
+	resume_last_file[0] = '\0';
+	resume_last_active = false;
+	resume_last_pos = -1.0;
+	resume_last_write_ms = 0;
+	resume_stopped_since = 0;
+	pthread_mutex_unlock(&resume_lock);
 }
 
 bool ampstream_metadata(const char *path, song_metadata_t *out) {

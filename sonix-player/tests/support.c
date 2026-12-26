@@ -6,6 +6,7 @@
 #include "src/system/library/cue.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -17,8 +18,11 @@ void thread_be_background(const char *name) { (void)name; }
 void thread_signal_stack(void) {}
 
 // The tests never touch a real card; this is the temporary card root they
-// read and write under.
-const char *storage_sd_root(void) { return "/tmp"; }
+// read and write under. A suite that needs an isolated one sets it here.
+const char *storage_sd_root(void) {
+	const char *over = getenv("SONIX_TEST_SD_ROOT");
+	return over && over[0] ? over : "/tmp";
+}
 
 bool has_extension(const char *path, const char *ext) {
 	size_t p = strlen(path), e = strlen(ext);
