@@ -2,6 +2,8 @@
 #define AMPSTREAM_H
 
 #include <stdbool.h>
+
+#include "ampautoplay.h"
 #include <stddef.h>
 
 #include "ampapi.h"
@@ -149,6 +151,35 @@ bool ampstream_cache_active(void);
 // two upcoming entries warming in the persistent cache when the setting is on.
 void ampstream_cache_tick(void);
 
+// The queue/order/context hooks let the Apple Music page save the full
+// playback queue and its playback mode, station and Autoplay session next to
+// the resume position. Without them (small host suites) ampstream saves its
+// own queue order with a default context.
+typedef struct {
+	int playback_mode;
+	bool ordered;
+	bool custom;
+	bool station;
+	char station_id[128];
+	ampautoplay_session_t autoplay;
+} ampstream_resume_context_t;
+
+typedef int (*ampstream_resume_order_cb_t)(char paths[][AMP_PATH_MAX], int max, int *selected);
+typedef void (*ampstream_resume_context_cb_t)(ampstream_resume_context_t *context);
+
+typedef struct {
+	ampapi_song_t *songs; // malloc'd, in saved playback order; free with ampstream_resume_free()
+	int count;
+	int selected;
+	double position;
+	double duration;
+	bool has_context;
+	ampstream_resume_context_t context;
+} ampstream_resume_t;
+
+void ampstream_resume_set_hooks(ampstream_resume_order_cb_t order_cb,
+								ampstream_resume_context_cb_t context_cb);
+
 // The last Apple Music position, persisted across a shutdown/reboot so the
 // next visit to the Apple Music app can offer to continue where it stopped.
 // `active` is true while playing or paused; `flush` forces the write (shutdown
@@ -156,6 +187,8 @@ void ampstream_cache_tick(void);
 // Apple position when it has a path; an empty path preserves it.
 void ampstream_resume_note(const char *file, bool active, double position, double total, bool flush);
 bool ampstream_resume_peek(ampapi_song_t *song, double *position, double *duration);
+bool ampstream_resume_read(ampstream_resume_t *resume);
+void ampstream_resume_free(ampstream_resume_t *resume);
 void ampstream_resume_clear(void);
 
 // Display metadata for the queue entry the path names.

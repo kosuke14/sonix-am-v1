@@ -1181,6 +1181,19 @@ void device_state_play_list_ordered_at(const char *const *list, int count, int s
 	}
 }
 
+void device_state_play_list_restored(const char *const *list, int count, int start_index,
+									 playback_mode_t mode, bool ordered, bool custom, double position) {
+	if (!list || count <= 0) {
+		return;
+	}
+	playlist_restore_paths(list, count, start_index, mode, ordered, custom);
+
+	char path[512];
+	if (playlist_current_path(path, sizeof(path))) {
+		load_and_play_at(path, position);
+	}
+}
+
 // Jumps to a specific entry of the current queue: the queue page's tap.
 bool device_state_play_queue_index(int index) {
 	if (!playlist_set_current(index)) {

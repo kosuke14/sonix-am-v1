@@ -63,8 +63,6 @@ static bool remember_checked; // the private file exists; the switch mirrors it
 static char pending_user[128], pending_pass[128]; // wiped once the outcome is in
 static bool resume_prompt_checked;
 static bool resume_pending;
-static ampapi_song_t resume_song;
-static double resume_position;
 static void maybe_resume_prompt(void);
 
 // One page of search results, which is what the low-end screen needs.
@@ -319,6 +317,62 @@ static void station_playback_begin(bool station) {
 	station_refill_started_at = 0;
 	station_refill_serial++;
 	ampautoplay_set_station(station && station_play_id[0]);
+}
+
+// The resume snapshot keeps the whole playback queue and its state, not just
+// the one saved track. The page supplies the live queue order and the mode,
+// station and Autoplay session when the stream layer writes the snapshot.
+static int amp_resume_order_cb(char paths[][AMP_PATH_MAX], int max, int *selected) {
+	int count = playlist_count();
+	if (count <= 0 || count > max) {
+		return 0;
+	}
+	int filled = 0;
+	for (int i = 0; i < count; i++) {
+		char path[512];
+		if (!playlist_path_at(i, path, sizeof(path)) || !ampstream_owns(path) ||
+			strlen(path) >= AMP_PATH_MAX) {
+			return 0;
+		}
+		snprintf(paths[filled], AMP_PATH_MAX, "%s", path);
+		filled++;
+	}
+	if (selected) {
+		*selected = playlist_current_index();
+	}
+	return filled;
+}
+
+static void amp_resume_context_cb(ampstream_resume_context_t *ctx) {
+	if (!ctx) {
+		return;
+	}
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->playback_mode = (int)playlist_get_mode();
+	ctx->ordered = playlist_is_ordered();
+	ctx->custom = playlist_is_custom();
+	ctx->station = station_play_id[0] != '\0';
+	snprintf(ctx->station_id, sizeof(ctx->station_id), "%s", station_play_id);
+	ampautoplay_save_session(&ctx->autoplay);
+}
+
+static void station_playback_restore(const ampstream_resume_context_t *ctx) {
+	bool station = ctx && ctx->station && ctx->station_id[0];
+	if (station) {
+		snprintf(station_play_id, sizeof(station_play_id), "%s", ctx->station_id);
+		station_play_gen = ampstream_generation();
+	} else {
+		station_play_id[0] = '\0';
+		station_play_gen = 0;
+	}
+	station_refill_running = false;
+	station_refill_failed_at = 0;
+	station_refill_started_at = 0;
+	station_refill_serial++;
+	ampautoplay_set_station(station);
+	if (ctx) {
+		ampautoplay_restore_session(&ctx->autoplay);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,26 +1134,53 @@ static void amp_resume_play_cb(void *user) {
 	if (!resume_pending) {
 		return;
 	}
-	ampapi_song_t song = resume_song;
-	double pos = resume_position;
 	resume_pending = false;
+	ampstream_resume_t resume;
+	memset(&resume, 0, sizeof(resume));
+	if (!ampstream_resume_read(&resume)) {
+		ampstream_resume_clear();
+		return;
+	}
 	ampstream_resume_clear();
 	if (!ampnative_signed_in()) {
 		toast_error("amp_not_authenticated");
+		ampstream_resume_free(&resume);
 		return;
 	}
-	char paths[1][AMP_PATH_MAX];
-	const char *pointers[1] = {NULL};
+	int count = resume.count;
+	if (!resume.songs || count <= 0 || resume.selected < 0 || resume.selected >= count) {
+		ampstream_resume_free(&resume);
+		return;
+	}
+	char (*paths)[AMP_PATH_MAX] = calloc((size_t)count, sizeof(*paths));
+	const char **pointers = calloc((size_t)count, sizeof(*pointers));
 	int queued = 0, selected = 0;
 	char error[192] = "";
-	if (!ampstream_queue(&song, 1, 0, paths, pointers, &queued, &selected, error, sizeof(error))) {
+	bool ok = paths && pointers &&
+			  ampstream_queue(resume.songs, count, resume.selected, paths, pointers, &queued, &selected,
+							  error, sizeof(error));
+	if (ok && queued > 0 && selected >= 0 && selected < queued) {
+		if (resume.has_context) {
+			station_playback_restore(&resume.context);
+			streamturn_abandon_all();
+			playback_mode_t mode = (playback_mode_t)resume.context.playback_mode;
+			device_state_play_list_restored(pointers, queued, selected, mode, resume.context.ordered,
+											resume.context.custom, resume.position);
+		} else {
+			// A snapshot written before queues were saved: one ordered track,
+			// the same place the old resume landed.
+			station_playback_begin(false);
+			streamturn_abandon_all();
+			device_state_play_list_restored(pointers, queued, selected, PLAYBACK_MODE_NORMAL, true, true,
+											resume.position);
+		}
+		player_open_when_ready(pointers[selected]);
+	} else {
 		toast_error(error[0] ? error : "ampapi_failed");
-		return;
 	}
-	station_playback_begin(false);
-	streamturn_abandon_all();
-	device_state_play_list_ordered_at(pointers, queued, selected, pos);
-	player_open_when_ready(pointers[selected]);
+	free(pointers);
+	free(paths);
+	ampstream_resume_free(&resume);
 }
 
 static void amp_resume_cancel_cb(void *user) {
@@ -1122,8 +1203,6 @@ static void maybe_resume_prompt(void) {
 	if (!ampstream_resume_peek(&song, &pos, &duration) || pos < 1.0) {
 		return;
 	}
-	resume_song = song;
-	resume_position = pos;
 	resume_pending = true;
 	char title[72];
 	amp_resume_title_text(song.title[0] ? song.title : song.artist, title, sizeof(title));
@@ -4865,6 +4944,7 @@ void amppage_init(gui_config_t *cfg) {
 	device_state_add_prepare_cb(ampstream_prepare);
 	streamturn_register_abandon(ampstream_cancel);
 	ampstream_set_slow_start_cb(on_amp_slow_start);
+	ampstream_resume_set_hooks(amp_resume_order_cb, amp_resume_context_cb);
 	ampitunes_set_root(storage_sd_root());
 	qobuzart_set_root(storage_sd_root()); // list covers, cached on the card
 	art_timer = lv_timer_create(art_poll_cb, 200, NULL);

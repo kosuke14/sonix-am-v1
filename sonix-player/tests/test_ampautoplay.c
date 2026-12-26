@@ -439,6 +439,28 @@ int main(void) {
 	last_path(path, sizeof(path));
 	assert(strstr(path, "POST /v1/me/stations/next-tracks/ra.cp-144001611?limit=10") != NULL);
 
+	// The continuous-station session and its seen list survive a restore, so
+	// a reboot continues the same station instead of seeding a new one.
+	ampautoplay_session_t saved_session;
+	ampautoplay_save_session(&saved_session);
+	assert(saved_session.enabled && !saved_session.station_active);
+	assert(strcmp(saved_session.station_id, "ra.cp-144001611") == 0);
+	assert(saved_session.seen_count > 0);
+	ampautoplay_set_station(false);
+	ampautoplay_session_t cleared_session;
+	ampautoplay_save_session(&cleared_session);
+	assert(!cleared_session.station_id[0] && cleared_session.seen_count == 0);
+	assert(ampautoplay_restore_session(&saved_session));
+	ampautoplay_session_t restored_session;
+	ampautoplay_save_session(&restored_session);
+	assert(restored_session.enabled && !restored_session.station_active);
+	assert(strcmp(restored_session.station_id, saved_session.station_id) == 0);
+	assert(restored_session.seen_count == saved_session.seen_count);
+	assert(restored_session.seen_next == saved_session.seen_next);
+	for (int i = 0; i < saved_session.seen_count; i++) {
+		assert(strcmp(restored_session.seen_ids[i], saved_session.seen_ids[i]) == 0);
+	}
+
 	// Off: near the end again, no request and no append.
 	move_to_index(playlist_count() - 1);
 	ampautoplay_set_enabled(false);
@@ -485,6 +507,17 @@ int main(void) {
 	assert(hits() == hits_before);
 	assert(queue_changes == changes);
 	playlist_set_mode(PLAYBACK_MODE_NORMAL);
+
+	// The station/enabled flags in a restored session gate Autoplay again.
+	ampautoplay_session_t current_session;
+	ampautoplay_save_session(&current_session);
+	ampautoplay_session_t paused_session = current_session;
+	paused_session.station_active = true;
+	paused_session.enabled = false;
+	assert(ampautoplay_restore_session(&paused_session));
+	assert(!ampautoplay_enabled() && !ampautoplay_eligible());
+	assert(ampautoplay_restore_session(&current_session));
+	assert(ampautoplay_enabled() && ampautoplay_eligible());
 
 	// Local files are not an Apple Music queue and hide the toggle.
 	snprintf(test_current_file, sizeof(test_current_file), "/tmp/local.flac");

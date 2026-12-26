@@ -571,9 +571,26 @@ static void test_playlist(void) {
 	assert(playlist_remove_at(2));
 	assert(playlist_current_index() == 1 && playlist_current_path(at, sizeof(at)) && strcmp(at, "c.mp3") == 0);
 
+	const char *saved[] = {"b.mp3", "d.mp3", "a.mp3", "c.mp3"};
+	playlist_restore_paths(saved, 4, 2, PLAYBACK_MODE_SHUFFLE_REPEAT, false, true);
+	assert(playlist_count() == 4 && playlist_current_index() == 2);
+	assert(playlist_get_mode() == PLAYBACK_MODE_SHUFFLE_REPEAT);
+	assert(playlist_is_custom() && !playlist_is_ordered());
+	for (int i = 0; i < 4; i++) {
+		assert(playlist_path_at(i, at, sizeof(at)) && strcmp(at, saved[i]) == 0);
+	}
+	assert(playlist_peek_auto(peek, sizeof(peek)) && strcmp(peek, "c.mp3") == 0);
+	playlist_restore_paths(paths, 3, 1, PLAYBACK_MODE_SHUFFLE, true, false);
+	assert(playlist_is_ordered() && playlist_get_mode() == PLAYBACK_MODE_NORMAL);
+	assert(playlist_count() == 3 && playlist_current_index() == 1);
+	assert(playlist_path_at(0, at, sizeof(at)) && strcmp(at, paths[0]) == 0);
+	assert(playlist_path_at(1, at, sizeof(at)) && strcmp(at, paths[1]) == 0);
+	assert(playlist_path_at(2, at, sizeof(at)) && strcmp(at, paths[2]) == 0);
+
 	playlist_clear();
 	puts("PASS nonmutating next-track look-ahead in normal/repeat/shuffle/ordered queues");
 	puts("PASS queue edits: a move and a removal follow the playing track");
+	puts("PASS restored queue keeps its exact playback order, mode and flags");
 }
 
 static void test_leases(void) {

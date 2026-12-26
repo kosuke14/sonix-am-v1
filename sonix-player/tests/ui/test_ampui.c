@@ -219,20 +219,61 @@ void device_state_play_list_ordered_at(const char *const *list, int count, int s
 			 list && count > 0 && list[start_index] ? list[start_index] : "");
 	test_play_ordered_at_pos = position;
 }
+static int test_play_restored_calls;
+static char test_play_restored_first[AMP_PATH_MAX];
+static int test_play_restored_count;
+static int test_play_restored_selected;
+static playback_mode_t test_play_restored_mode;
+static bool test_play_restored_ordered;
+static bool test_play_restored_custom;
+static double test_play_restored_pos;
+void device_state_play_list_restored(const char *const *list, int count, int start_index,
+									 playback_mode_t mode, bool ordered, bool custom, double position) {
+	test_play_restored_calls++;
+	test_play_restored_count = count;
+	test_play_restored_selected = start_index;
+	test_play_restored_mode = mode;
+	test_play_restored_ordered = ordered;
+	test_play_restored_custom = custom;
+	test_play_restored_pos = position;
+	snprintf(test_play_restored_first, sizeof(test_play_restored_first), "%s",
+			 list && count > 0 && start_index >= 0 && start_index < count ? list[start_index] : "");
+}
 
 /* ---- the streaming backends under the page -------------------------------- */
 
 bool ampstream_owns(const char *path) { return path && strncmp(path, "amp://", 6) == 0; }
-void ampautoplay_set_station(bool station) { (void)station; }
+static bool test_autoplay_station;
+static ampautoplay_session_t test_autoplay_restored;
+static int test_autoplay_restore_calls;
+void ampautoplay_set_station(bool station) { test_autoplay_station = station; }
+void ampautoplay_save_session(ampautoplay_session_t *out) {
+	if (!out) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->enabled = true;
+	out->station_active = test_autoplay_station;
+}
+bool ampautoplay_restore_session(const ampautoplay_session_t *in) {
+	if (!in) {
+		return false;
+	}
+	test_autoplay_restore_calls++;
+	test_autoplay_restored = *in;
+	return true;
+}
 void ampautoplay_tick(void) {}
 static bool test_amp_queue_ok;
 bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char paths[][AMP_PATH_MAX],
 					 const char **pointers, int *queued, int *selected, char *error, size_t size) {
 	if (test_amp_queue_ok && tracks && count > 0 && paths && pointers && queued && selected) {
-		snprintf(paths[0], AMP_PATH_MAX, "%s", "amp://9/0.aac");
-		pointers[0] = paths[0];
-		*queued = 1;
-		*selected = start >= 0 ? start : 0;
+		for (int i = 0; i < count; i++) {
+			snprintf(paths[i], AMP_PATH_MAX, "amp://9/%d.aac", i);
+			pointers[i] = paths[i];
+		}
+		*queued = count;
+		*selected = start >= 0 && start < count ? start : 0;
 		if (error && size) { error[0] = '\0'; }
 		return true;
 	}
@@ -265,6 +306,8 @@ void ampstream_cache_tick(void) {}
 static bool test_resume_available;
 static ampapi_song_t test_resume_song;
 static double test_resume_position;
+static ampstream_resume_t test_resume_snapshot;
+static bool test_resume_has_snapshot;
 bool ampstream_resume_peek(ampapi_song_t *song, double *position, double *duration) {
 	if (!test_resume_available) {
 		return false;
@@ -277,6 +320,44 @@ bool ampstream_resume_peek(ampapi_song_t *song, double *position, double *durati
 void ampstream_resume_clear(void) { test_resume_available = false; }
 void ampstream_resume_note(const char *file, bool active, double position, double total, bool flush) {
 	(void)file; (void)active; (void)position; (void)total; (void)flush;
+}
+void ampstream_resume_set_hooks(ampstream_resume_order_cb_t order_cb,
+								ampstream_resume_context_cb_t context_cb) {
+	(void)order_cb; (void)context_cb;
+}
+bool ampstream_resume_read(ampstream_resume_t *resume) {
+	if (!test_resume_available || !resume) {
+		return false;
+	}
+	memset(resume, 0, sizeof(*resume));
+	if (test_resume_has_snapshot && test_resume_snapshot.songs && test_resume_snapshot.count > 0) {
+		int count = test_resume_snapshot.count;
+		resume->songs = calloc((size_t)count, sizeof(*resume->songs));
+		assert(resume->songs);
+		memcpy(resume->songs, test_resume_snapshot.songs, (size_t)count * sizeof(*resume->songs));
+		resume->count = count;
+		resume->selected = test_resume_snapshot.selected;
+		resume->position = test_resume_snapshot.position;
+		resume->duration = test_resume_snapshot.duration;
+		resume->has_context = test_resume_snapshot.has_context;
+		resume->context = test_resume_snapshot.context;
+		return true;
+	}
+	resume->songs = calloc(1, sizeof(*resume->songs));
+	assert(resume->songs);
+	resume->songs[0] = test_resume_song;
+	resume->count = 1;
+	resume->selected = 0;
+	resume->position = test_resume_position;
+	resume->duration = 240.0;
+	return true;
+}
+void ampstream_resume_free(ampstream_resume_t *resume) {
+	if (!resume) {
+		return;
+	}
+	free(resume->songs);
+	memset(resume, 0, sizeof(*resume));
 }
 static bool test_amp_error_pending;
 static char test_amp_error_text[192];
@@ -605,7 +686,11 @@ bool ampkeep_song_remove(const ampapi_song_t *song, char *removed_path,
 	}
 	return true;
 }
+static playback_mode_t test_playback_mode = PLAYBACK_MODE_NORMAL;
 void playlist_set_mode(playback_mode_t mode) { (void)mode; }
+playback_mode_t playlist_get_mode(void) { return test_playback_mode; }
+bool playlist_is_ordered(void) { return false; }
+bool playlist_is_custom(void) { return true; }
 
 int ampapi_album_tracks(const char *dev_token, const char *music_user_token,
 						const char *storefront, const char *album_id, ampapi_song_t *out, int max,
@@ -1008,9 +1093,43 @@ static void test_amp_resume_prompt(void) {
 	snprintf(test_resume_song.artist, sizeof(test_resume_song.artist), "%s", "Test Artist");
 	test_resume_position = 83.0;
 	test_resume_available = true;
+
+	// The saved queue, playback mode, station and Autoplay session all come
+	// back with the position, not just one track.
+	ampapi_song_t queue[2];
+	memset(queue, 0, sizeof(queue));
+	snprintf(queue[0].id, sizeof(queue[0].id), "%s", "12345");
+	snprintf(queue[0].play_id, sizeof(queue[0].play_id), "%s", "12345");
+	snprintf(queue[0].title, sizeof(queue[0].title), "%s", "Resume Song");
+	snprintf(queue[1].id, sizeof(queue[1].id), "%s", "67890");
+	snprintf(queue[1].play_id, sizeof(queue[1].play_id), "%s", "67890");
+	snprintf(queue[1].title, sizeof(queue[1].title), "%s", "Next Song");
+	memset(&test_resume_snapshot, 0, sizeof(test_resume_snapshot));
+	test_resume_snapshot.songs = queue;
+	test_resume_snapshot.count = 2;
+	test_resume_snapshot.selected = 1;
+	test_resume_snapshot.position = 83.0;
+	test_resume_snapshot.duration = 240.0;
+	test_resume_snapshot.has_context = true;
+	test_resume_snapshot.context.playback_mode = PLAYBACK_MODE_SHUFFLE_REPEAT;
+	test_resume_snapshot.context.ordered = false;
+	test_resume_snapshot.context.custom = true;
+	test_resume_snapshot.context.station = true;
+	snprintf(test_resume_snapshot.context.station_id,
+			 sizeof(test_resume_snapshot.context.station_id), "%s", "ra.station-1");
+	test_resume_snapshot.context.autoplay.enabled = false;
+	test_resume_snapshot.context.autoplay.station_active = true;
+	snprintf(test_resume_snapshot.context.autoplay.station_id,
+			 sizeof(test_resume_snapshot.context.autoplay.station_id), "%s", "ra.cp-777");
+	test_resume_has_snapshot = true;
+
 	test_amp_queue_ok = true;
 	confirm_up = false;
 	test_play_ordered_at_calls = 0;
+	test_play_restored_calls = 0;
+	test_autoplay_station = false;
+	test_autoplay_restore_calls = 0;
+	memset(&test_autoplay_restored, 0, sizeof(test_autoplay_restored));
 	load_main_again();
 	assert(confirm_up);
 	assert(strcmp(last_confirm_title, tr("amp_resume_title")) == 0);
@@ -1018,14 +1137,26 @@ static void test_amp_resume_prompt(void) {
 	assert(strstr(last_confirm_message, "1:23") != NULL);
 	assert(last_confirm_ok != NULL);
 	last_confirm_ok(last_confirm_user);
-	assert(test_play_ordered_at_calls == 1);
-	assert(strcmp(test_play_ordered_at_path, "amp://9/0.aac") == 0);
-	assert(test_play_ordered_at_pos > 82.9 && test_play_ordered_at_pos < 83.1);
+	assert(test_play_restored_calls == 1);
+	assert(test_play_restored_count == 2);
+	assert(test_play_restored_selected == 1);
+	assert(strcmp(test_play_restored_first, "amp://9/1.aac") == 0);
+	assert(test_play_restored_mode == PLAYBACK_MODE_SHUFFLE_REPEAT);
+	assert(!test_play_restored_ordered);
+	assert(test_play_restored_custom);
+	assert(test_play_restored_pos > 82.9 && test_play_restored_pos < 83.1);
+	assert(test_autoplay_station);
+	assert(test_autoplay_restore_calls == 1);
+	assert(!test_autoplay_restored.enabled);
+	assert(test_autoplay_restored.station_active);
+	assert(strcmp(test_autoplay_restored.station_id, "ra.cp-777") == 0);
 	assert(!test_resume_available);
+	test_resume_has_snapshot = false;
+	test_resume_snapshot.songs = NULL;
 	test_amp_queue_ok = false;
 	test_signed_in = false;
 	confirm_up = false;
-	printf("PASS Apple Music resume prompt restores the saved position\n");
+	printf("PASS Apple Music resume prompt restores position, queue, mode and Autoplay state\n");
 }
 
 static void test_signed_in_tabs(void) {

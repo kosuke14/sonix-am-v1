@@ -4,6 +4,7 @@
 #include "src/system/audio/audio.h"
 #include "src/system/library/library.h"
 #include "src/system/library/metadata.h"
+#include "src/system/playback/playlist.h"
 
 // Full snapshot of everything the UI cares about: what is playing, how far into
 // it playback has got, the loaded track's metadata, battery, and volume. Each
@@ -98,6 +99,11 @@ void device_state_play_list_ordered(const char *const *list, int count, int star
 // The same, starting `position` seconds into the first track: a folder book
 // resumed where it was left. Below zero means its beginning.
 void device_state_play_list_ordered_at(const char *const *list, int count, int start_index, double position);
+
+// Resumes an Apple Music queue with its saved playback order, mode and
+// shuffle/ordered flags, starting the selected track at `position`.
+void device_state_play_list_restored(const char *const *list, int count, int start_index,
+									 playback_mode_t mode, bool ordered, bool custom, double position);
 
 // Before a file starts, someone can say "not yet".
 //

@@ -40,6 +40,12 @@ void playlist_load_paths(const char *const *list, int count, int start_index);
 // like a normal queue.
 void playlist_load_paths_ordered(const char *const *list, int count, int start_index);
 
+// Puts back a saved queue in the exact playback order it was left in, without
+// dealing shuffle again, and restores its playback mode and custom/ordered
+// flags. Used when an Apple Music queue is resumed after a restart.
+void playlist_restore_paths(const char *const *list, int count, int start_index, playback_mode_t mode,
+							bool ordered, bool custom);
+
 // Puts `path` into the queue right after the track playing now ("add to
 // queue"). Adding a second track puts it after the first one added, a third
 // after the second, and so on -- tracks queued this way keep the order they

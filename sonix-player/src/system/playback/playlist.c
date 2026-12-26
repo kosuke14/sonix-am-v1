@@ -626,6 +626,34 @@ void playlist_load_paths_ordered(const char *const *list, int count, int start_i
 	order_identity(start);
 }
 
+// Restores a saved queue exactly as it was: `list` is already in playback
+// order, so it is not re-dealt even when the mode is shuffle or shuffle
+// repeat. The mode, ordered and custom flags all come back with it. Used by
+// the Apple Music resume snapshot, which owns the queue's metadata and the
+// streaming paths those entries map to.
+void playlist_restore_paths(const char *const *list, int count, int start_index, playback_mode_t restored_mode,
+							bool ordered, bool custom) {
+	playlist_clear();
+
+	for (int i = 0; i < count; i++) {
+		if (list[i] && list[i][0]) {
+			push_path(list[i]);
+		}
+	}
+
+	custom_queue = custom;
+	ordered_queue = ordered;
+	if (restored_mode < PLAYBACK_MODE_NORMAL || restored_mode > PLAYBACK_MODE_SHUFFLE_REPEAT) {
+		restored_mode = PLAYBACK_MODE_NORMAL;
+	}
+	mode = ordered ? PLAYBACK_MODE_NORMAL : restored_mode;
+	config_set_int("player", "playback_mode", (int)mode);
+	config_save();
+
+	size_t start = (start_index >= 0 && (size_t)start_index < entry_count) ? (size_t)start_index : 0;
+	order_identity(start);
+}
+
 bool playlist_insert_next(const char *path) {
 	if (!path || !path[0]) {
 		return false;

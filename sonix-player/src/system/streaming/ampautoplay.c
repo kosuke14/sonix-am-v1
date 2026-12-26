@@ -22,7 +22,7 @@
 #define AUTOPLAY_TRIGGER_REMAINING 4
 #define AUTOPLAY_TIMEOUT_SECS 20
 #define AUTOPLAY_RETRY_SECS 3
-#define AUTOPLAY_SEEN 64
+#define AUTOPLAY_SEEN AMPAUTOPLAY_SEEN
 
 // One autoplay session belongs to one ampstream queue generation. The station
 // id is remembered once the seed request answers so later batches ask Apple
@@ -34,7 +34,7 @@ static bool running;
 static unsigned request_serial;
 static time_t started_at;
 static time_t failed_at;
-static char seen_ids[AUTOPLAY_SEEN][64];
+static char seen_ids[AUTOPLAY_SEEN][AMPAUTOPLAY_SEEN_ID];
 static int seen_next;
 static int seen_count;
 
@@ -103,6 +103,80 @@ void ampautoplay_set_enabled(bool on) {
 	running = false;
 	started_at = 0;
 	failed_at = 0;
+}
+
+static void copy_seen_id(char *dst, size_t size, const char *src) {
+	if (!dst || size == 0) {
+		return;
+	}
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t len = 0;
+	while (len < size - 1 && src[len]) {
+		len++;
+	}
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+}
+
+void ampautoplay_save_session(ampautoplay_session_t *out) {
+	if (!out) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->enabled = ampautoplay_enabled();
+	out->station_active = station_active;
+	snprintf(out->station_id, sizeof(out->station_id), "%s", station_id);
+	int count = seen_count;
+	if (count < 0) {
+		count = 0;
+	} else if (count > AMPAUTOPLAY_SEEN) {
+		count = AMPAUTOPLAY_SEEN;
+	}
+	int next = seen_next;
+	if (next < 0 || next >= AMPAUTOPLAY_SEEN) {
+		next = count < AMPAUTOPLAY_SEEN ? count : 0;
+	}
+	out->seen_count = count;
+	out->seen_next = next;
+	for (int i = 0; i < count; i++) {
+		copy_seen_id(out->seen_ids[i], sizeof(out->seen_ids[i]), seen_ids[i]);
+	}
+}
+
+bool ampautoplay_restore_session(const ampautoplay_session_t *in) {
+	if (!in) {
+		return false;
+	}
+	if (in->enabled != ampautoplay_enabled()) {
+		ampautoplay_set_enabled(in->enabled);
+	}
+	station_active = in->station_active;
+	snprintf(station_id, sizeof(station_id), "%s", in->station_id);
+	memset(seen_ids, 0, sizeof(seen_ids));
+	int count = in->seen_count;
+	if (count < 0) {
+		count = 0;
+	} else if (count > AMPAUTOPLAY_SEEN) {
+		count = AMPAUTOPLAY_SEEN;
+	}
+	int next = in->seen_next;
+	if (next < 0 || next >= AMPAUTOPLAY_SEEN) {
+		next = count < AMPAUTOPLAY_SEEN ? count : 0;
+	}
+	seen_count = count;
+	seen_next = next;
+	for (int i = 0; i < count; i++) {
+		copy_seen_id(seen_ids[i], sizeof(seen_ids[i]), in->seen_ids[i]);
+	}
+	running = false;
+	started_at = 0;
+	failed_at = 0;
+	request_serial++;
+	session_generation = ampstream_generation();
+	return true;
 }
 
 bool ampautoplay_eligible(void) {

@@ -647,6 +647,32 @@ static bool wait_for_file(const char *path, int timeout_ms) {
 	return access(path, F_OK) == 0;
 }
 
+static int resume_test_reverse_order(char paths[][AMP_PATH_MAX], int max, int *selected) {
+	(void)max;
+	snprintf(paths[0], AMP_PATH_MAX, "%s", g_paths[1]);
+	snprintf(paths[1], AMP_PATH_MAX, "%s", g_paths[0]);
+	if (selected) {
+		*selected = 1;
+	}
+	return 2;
+}
+
+static void resume_test_context(ampstream_resume_context_t *ctx) {
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->playback_mode = 3; // shuffle repeat
+	ctx->ordered = false;
+	ctx->custom = true;
+	ctx->station = true;
+	snprintf(ctx->station_id, sizeof(ctx->station_id), "%s", "ra.station-9");
+	ctx->autoplay.enabled = false;
+	ctx->autoplay.station_active = true;
+	snprintf(ctx->autoplay.station_id, sizeof(ctx->autoplay.station_id), "%s", "ra.cp-777");
+	ctx->autoplay.seen_count = 2;
+	ctx->autoplay.seen_next = 2;
+	snprintf(ctx->autoplay.seen_ids[0], sizeof(ctx->autoplay.seen_ids[0]), "%s", "901");
+	snprintf(ctx->autoplay.seen_ids[1], sizeof(ctx->autoplay.seen_ids[1]), "%s", "902");
+}
+
 static bool amp_read_some(const char *path, size_t want) {
 	ampstream_info_t info;
 	ampstream_file_t *file = NULL;
@@ -1144,8 +1170,50 @@ int main(void) {
 	assert(!ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
 	ampstream_resume_note(g_paths[0], true, 22.0, 60.0, true);
 	assert(ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+
+	// The resume snapshot carries the whole playback queue, selected index and
+	// context hooks (order, mode, station, Autoplay session), with the queue
+	// sidecar invalidated/folded automatically when it disappears.
+	ampstream_resume_t readback;
+	assert(ampstream_resume_read(&readback));
+	assert(readback.count == 2 && readback.selected == 0 && readback.has_context);
+	assert(readback.context.playback_mode == 0);
+	assert(!readback.context.station && !readback.context.autoplay.station_active);
+	assert(strcmp(readback.songs[0].id, "4401234567") == 0);
+	assert(strcmp(readback.songs[1].id, "8800000002") == 0);
+	assert(readback.position > 21.9 && readback.position < 22.1);
+	ampstream_resume_free(&readback);
+
+	ampstream_resume_clear();
+	ampstream_resume_set_hooks(resume_test_reverse_order, resume_test_context);
+	ampstream_resume_note(g_paths[1], true, 33.3, 200.0, true);
+	assert(ampstream_resume_read(&readback));
+	assert(readback.count == 2 && readback.selected == 0 && readback.has_context);
+	assert(strcmp(readback.songs[0].id, "8800000002") == 0);
+	assert(strcmp(readback.songs[1].id, "4401234567") == 0);
+	assert(readback.context.playback_mode == 3);
+	assert(!readback.context.ordered && readback.context.custom && readback.context.station);
+	assert(strcmp(readback.context.station_id, "ra.station-9") == 0);
+	assert(!readback.context.autoplay.enabled && readback.context.autoplay.station_active);
+	assert(strcmp(readback.context.autoplay.station_id, "ra.cp-777") == 0);
+	assert(readback.context.autoplay.seen_count == 2);
+	assert(strcmp(readback.context.autoplay.seen_ids[0], "901") == 0);
+	assert(strcmp(readback.context.autoplay.seen_ids[1], "902") == 0);
+	ampstream_resume_free(&readback);
+
+	char resume_q[700];
+	snprintf(resume_q, sizeof(resume_q), "%s/.local/applemusic-cache/ampresume.q", g_sd_root);
+	assert(unlink(resume_q) == 0);
+	assert(ampstream_resume_read(&readback));
+	assert(!readback.has_context && readback.count == 1 && readback.selected == 0);
+	assert(strcmp(readback.songs[0].id, "8800000002") == 0);
+	ampstream_resume_free(&readback);
+	ampstream_resume_clear();
+	ampstream_resume_set_hooks(NULL, NULL);
+
 	ampstream_resume_note(g_paths[0], false, 22.0, 60.0, true);
 	assert(!ampstream_resume_peek(&resume_song, &resume_pos, &resume_dur));
+	assert(!ampstream_resume_read(&readback));
 	fprintf(stderr, "resume position saves/loads and clears on local playback or stop\n");
 
 	// ---- cache cap + eviction: oldest complete entry goes, newest stays ----

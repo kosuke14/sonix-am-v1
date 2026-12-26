@@ -165,7 +165,14 @@ static long amp_last_slow_notice_ms;
 #define AMP_CACHE_MIN_FREE (256LL * 1024LL * 1024LL)
 #define AMP_CACHE_IDX_MAGIC "AMPIDX1\n"
 #define AMP_CACHE_RESUME_MAGIC "AMPRES01"
-#define AMP_CACHE_RESUME_VERSION 1u
+#define AMP_CACHE_RESUME_VERSION 2u
+#define AMP_CACHE_RESUME_QUEUE_MAGIC "AMPQRES1"
+#define AMP_CACHE_RESUME_QUEUE_VERSION 1u
+#define AMP_RESUME_FLAG_ORDERED 0x1u
+#define AMP_RESUME_FLAG_CUSTOM 0x2u
+#define AMP_RESUME_FLAG_STATION 0x4u
+#define AMP_RESUME_FLAG_AUTOPLAY_ENABLED 0x8u
+#define AMP_RESUME_FLAG_AUTOPLAY_STATION 0x10u
 
 typedef struct {
 	char adam_id[32];
@@ -1772,7 +1779,7 @@ static bool amp_cache_sweep_dir(const char *dir) {
 			unlink(full);
 			continue;
 		}
-		if (strcmp(name, "ampresume.tmp") == 0) {
+		if (strcmp(name, "ampresume.tmp") == 0 || strcmp(name, "ampresume.q.tmp") == 0) {
 			unlink(full);
 			continue;
 		}
@@ -4012,6 +4019,17 @@ static double resume_last_pos = -1.0;
 static long resume_last_write_ms;
 static long resume_stopped_since;
 static bool resume_non_amp_cleared;
+static bool resume_sidecar_valid;
+static uint32_t resume_sidecar_hash;
+static int resume_sidecar_count;
+static ampstream_resume_order_cb_t resume_order_cb;
+static ampstream_resume_context_cb_t resume_context_cb;
+
+void ampstream_resume_set_hooks(ampstream_resume_order_cb_t order_cb,
+                                ampstream_resume_context_cb_t context_cb) {
+	resume_order_cb = order_cb;
+	resume_context_cb = context_cb;
+}
 
 static bool amp_state_dir_path(char *out, size_t out_size) {
 	if (!out || out_size == 0) {
@@ -4045,12 +4063,12 @@ static bool amp_state_dir_path(char *out, size_t out_size) {
 	return false;
 }
 
-static bool amp_resume_path(char *out, size_t out_size) {
+static bool amp_resume_path(char *out, size_t out_size, const char *name) {
 	char dir[800];
 	if (!amp_state_dir_path(dir, sizeof(dir))) {
 		return false;
 	}
-	int n = snprintf(out, out_size, "%s/ampresume.bin", dir);
+	int n = snprintf(out, out_size, "%s/%s", dir, name);
 	return n > 0 && (size_t)n < out_size;
 }
 
@@ -4063,6 +4081,89 @@ static void amp_le32_put(uint8_t *p, uint32_t v) {
 
 static uint32_t amp_le32_get(const uint8_t *p) {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool amp_resume_write_u32(FILE *f, uint32_t v) {
+	uint8_t b[4];
+	amp_le32_put(b, v);
+	return fwrite(b, 1, sizeof(b), f) == sizeof(b);
+}
+
+static bool amp_resume_read_u32(FILE *f, uint32_t *out) {
+	if (!out) {
+		return false;
+	}
+	uint8_t b[4];
+	if (fread(b, 1, sizeof(b), f) != sizeof(b)) {
+		return false;
+	}
+	*out = amp_le32_get(b);
+	return true;
+}
+
+static uint32_t amp_hash_bytes(uint32_t h, const void *data, size_t len) {
+	const uint8_t *p = data;
+	for (size_t i = 0; i < len; i++) {
+		h ^= p[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static uint32_t amp_hash_u32(uint32_t h, uint32_t v) {
+	uint8_t b[4];
+	amp_le32_put(b, v);
+	return amp_hash_bytes(h, b, sizeof(b));
+}
+
+static uint32_t amp_hash_str(uint32_t h, const char *s) {
+	size_t len = s ? strlen(s) : 0;
+	h = amp_hash_u32(h, (uint32_t)len);
+	return len ? amp_hash_bytes(h, s, len) : h;
+}
+
+static uint32_t amp_hash_context(uint32_t h, const ampstream_resume_context_t *ctx) {
+	h = amp_hash_u32(h, (uint32_t)ctx->playback_mode);
+	uint32_t flags = (ctx->ordered ? AMP_RESUME_FLAG_ORDERED : 0u) |
+					 (ctx->custom ? AMP_RESUME_FLAG_CUSTOM : 0u) |
+					 (ctx->station ? AMP_RESUME_FLAG_STATION : 0u);
+	h = amp_hash_u32(h, flags);
+	h = amp_hash_str(h, ctx->station_id);
+	h = amp_hash_u32(h, ctx->autoplay.enabled ? 1u : 0u);
+	h = amp_hash_u32(h, ctx->autoplay.station_active ? 1u : 0u);
+	h = amp_hash_str(h, ctx->autoplay.station_id);
+	int seen_count = ctx->autoplay.seen_count;
+	if (seen_count < 0) {
+		seen_count = 0;
+	} else if (seen_count > AMPAUTOPLAY_SEEN) {
+		seen_count = AMPAUTOPLAY_SEEN;
+	}
+	h = amp_hash_u32(h, (uint32_t)seen_count);
+	h = amp_hash_u32(h, (uint32_t)ctx->autoplay.seen_next);
+	for (int i = 0; i < seen_count; i++) {
+		h = amp_hash_str(h, ctx->autoplay.seen_ids[i]);
+	}
+	return h;
+}
+
+static uint32_t amp_hash_queue_locked(uint32_t h) {
+	h = amp_hash_u32(h, (uint32_t)(queue ? queue_count : 0));
+	for (int i = 0; queue && i < queue_count; i++) {
+		const ampapi_song_t *s = &queue[i].song;
+		h = amp_hash_str(h, song_play_id(s));
+		h = amp_hash_str(h, s->id);
+		h = amp_hash_str(h, s->album_id);
+		h = amp_hash_str(h, s->title);
+		h = amp_hash_str(h, s->artist);
+		h = amp_hash_str(h, s->album);
+		h = amp_hash_str(h, s->artwork);
+		h = amp_hash_str(h, s->preview);
+		h = amp_hash_u32(h, (uint32_t)s->duration_ms);
+		h = amp_hash_u32(h, (uint32_t)s->track_count);
+		h = amp_hash_u32(h, (uint32_t)(s->added_key & 0xffffffffull));
+		h = amp_hash_u32(h, (uint32_t)(s->added_key >> 32));
+	}
+	return h;
 }
 
 static bool amp_resume_write_blob(FILE *f, const char *s) {
@@ -4094,9 +4195,9 @@ static bool amp_resume_read_blob(FILE *f, char *out, size_t out_size) {
 	return true;
 }
 
-static void amp_resume_remove_file(void) {
+static void amp_resume_remove_one(const char *name) {
 	char path[900];
-	if (!amp_resume_path(path, sizeof(path))) {
+	if (!amp_resume_path(path, sizeof(path), name)) {
 		return;
 	}
 	unlink(path);
@@ -4105,12 +4206,31 @@ static void amp_resume_remove_file(void) {
 	unlink(tmp);
 }
 
-static bool amp_resume_save(const ampapi_song_t *song, double position, double total) {
+static void amp_resume_remove_file(void) {
+	amp_resume_remove_one("ampresume.bin");
+	amp_resume_remove_one("ampresume.q");
+	resume_sidecar_valid = false;
+	resume_sidecar_hash = 0;
+	resume_sidecar_count = 0;
+}
+
+typedef struct {
+	ampapi_song_t song;
+	double position;
+	double duration;
+	uint32_t version;
+	uint32_t current_index;
+	uint32_t queue_count;
+	uint32_t queue_hash;
+} amp_resume_bin_t;
+
+static bool amp_resume_save_bin(const ampapi_song_t *song, double position, double total,
+                                int current_index, int queue_count, uint32_t queue_hash) {
 	if (!song || !song_play_id(song)[0]) {
 		return false;
 	}
 	char path[900];
-	if (!amp_resume_path(path, sizeof(path))) {
+	if (!amp_resume_path(path, sizeof(path), "ampresume.bin")) {
 		return false;
 	}
 	char tmp[920];
@@ -4130,11 +4250,14 @@ static bool amp_resume_save(const ampapi_song_t *song, double position, double t
 	uint32_t total_ms = total_secs <= 0.0 ? 0u
 						: total_secs > 4294967.0 ? 0xffffffffu
 												 : (uint32_t)(total_secs * 1000.0 + 0.5);
-	uint8_t header[20];
+	uint8_t header[32];
 	memcpy(header, AMP_CACHE_RESUME_MAGIC, 8);
 	amp_le32_put(header + 8, AMP_CACHE_RESUME_VERSION);
 	amp_le32_put(header + 12, pos_ms);
 	amp_le32_put(header + 16, total_ms);
+	amp_le32_put(header + 20, queue_count > 0 ? (uint32_t)current_index : 0u);
+	amp_le32_put(header + 24, queue_count > 0 ? (uint32_t)queue_count : 0u);
+	amp_le32_put(header + 28, queue_count > 0 ? queue_hash : 0u);
 	bool ok = fwrite(header, 1, sizeof(header), f) == sizeof(header);
 	ok = ok && amp_resume_write_blob(f, song->id);
 	ok = ok && amp_resume_write_blob(f, song->play_id);
@@ -4161,19 +4284,35 @@ static bool amp_resume_save(const ampapi_song_t *song, double position, double t
 	return true;
 }
 
-static bool amp_resume_load(ampapi_song_t *song, double *position, double *duration) {
+static bool amp_resume_load_bin(amp_resume_bin_t *out) {
+	if (!out) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
 	char path[900];
-	if (!amp_resume_path(path, sizeof(path))) {
+	if (!amp_resume_path(path, sizeof(path), "ampresume.bin")) {
 		return false;
 	}
 	FILE *f = fopen(path, "rb");
 	if (!f) {
 		return false;
 	}
-	uint8_t header[20];
+	uint8_t header[20] = {0};
 	bool ok = fread(header, 1, sizeof(header), f) == sizeof(header) &&
-			  memcmp(header, AMP_CACHE_RESUME_MAGIC, 8) == 0 &&
-			  amp_le32_get(header + 8) == AMP_CACHE_RESUME_VERSION;
+			  memcmp(header, AMP_CACHE_RESUME_MAGIC, 8) == 0;
+	uint32_t version = ok ? amp_le32_get(header + 8) : 0;
+	ok = ok && (version == 1u || version == AMP_CACHE_RESUME_VERSION);
+	uint32_t current_index = 0, queue_count = 0, queue_hash = 0;
+	if (ok && version >= 2u) {
+		uint8_t extra[12];
+		if (fread(extra, 1, sizeof(extra), f) != sizeof(extra)) {
+			ok = false;
+		} else {
+			current_index = amp_le32_get(extra);
+			queue_count = amp_le32_get(extra + 4);
+			queue_hash = amp_le32_get(extra + 8);
+		}
+	}
 	ampapi_song_t tmp;
 	memset(&tmp, 0, sizeof(tmp));
 	if (ok) {
@@ -4187,26 +4326,257 @@ static bool amp_resume_load(ampapi_song_t *song, double *position, double *durat
 			 amp_resume_read_blob(f, tmp.preview, sizeof(tmp.preview));
 	}
 	fclose(f);
-	if (!ok || !song_play_id(&tmp)[0]) {
-		unlink(path);
-		return false;
-	}
 	uint32_t pos_ms = amp_le32_get(header + 12);
 	uint32_t total_ms = amp_le32_get(header + 16);
-	if (pos_ms < 1000 || (total_ms > 0 && pos_ms >= total_ms)) {
-		unlink(path);
+	if (!ok || !song_play_id(&tmp)[0] || pos_ms < 1000 || (total_ms > 0 && pos_ms >= total_ms) ||
+		(queue_count > AMP_QUEUE_MAX) || (queue_count > 0 && current_index >= queue_count)) {
+		amp_resume_remove_file();
 		return false;
 	}
 	tmp.duration_ms = (int)(total_ms > 0 ? total_ms : (uint32_t)tmp.duration_ms);
-	if (song) {
-		*song = tmp;
+	out->song = tmp;
+	out->position = (double)pos_ms / 1000.0;
+	out->duration = total_ms > 0 ? (double)total_ms / 1000.0 : (double)tmp.duration_ms / 1000.0;
+	out->version = version;
+	out->current_index = current_index;
+	out->queue_count = queue_count;
+	out->queue_hash = queue_hash;
+	return true;
+}
+
+static bool amp_resume_queue_save(const ampapi_song_t *songs, int count,
+                                  const ampstream_resume_context_t *ctx, uint32_t fingerprint) {
+	if (!songs || count <= 0 || count > AMP_QUEUE_MAX || !ctx) {
+		return false;
 	}
-	if (position) {
-		*position = (double)pos_ms / 1000.0;
+	char path[900];
+	if (!amp_resume_path(path, sizeof(path), "ampresume.q")) {
+		return false;
 	}
-	if (duration) {
-		*duration = total_ms > 0 ? (double)total_ms / 1000.0 : (double)tmp.duration_ms / 1000.0;
+	char tmp[920];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *f = fopen(tmp, "wb");
+	if (!f) {
+		return false;
 	}
+	uint8_t header[36];
+	memcpy(header, AMP_CACHE_RESUME_QUEUE_MAGIC, 8);
+	amp_le32_put(header + 8, AMP_CACHE_RESUME_QUEUE_VERSION);
+	amp_le32_put(header + 12, (uint32_t)count);
+	uint32_t flags = (ctx->ordered ? AMP_RESUME_FLAG_ORDERED : 0u) |
+					 (ctx->custom ? AMP_RESUME_FLAG_CUSTOM : 0u) |
+					 (ctx->station ? AMP_RESUME_FLAG_STATION : 0u) |
+					 (ctx->autoplay.enabled ? AMP_RESUME_FLAG_AUTOPLAY_ENABLED : 0u) |
+					 (ctx->autoplay.station_active ? AMP_RESUME_FLAG_AUTOPLAY_STATION : 0u);
+	amp_le32_put(header + 16, flags);
+	amp_le32_put(header + 20, (uint32_t)ctx->playback_mode);
+	int seen_count = ctx->autoplay.seen_count;
+	if (seen_count < 0) {
+		seen_count = 0;
+	} else if (seen_count > AMPAUTOPLAY_SEEN) {
+		seen_count = AMPAUTOPLAY_SEEN;
+	}
+	int seen_next = ctx->autoplay.seen_next;
+	if (seen_next < 0 || seen_next >= AMPAUTOPLAY_SEEN) {
+		seen_next = 0;
+	}
+	amp_le32_put(header + 24, (uint32_t)seen_count);
+	amp_le32_put(header + 28, (uint32_t)seen_next);
+	amp_le32_put(header + 32, fingerprint);
+	bool ok = fwrite(header, 1, sizeof(header), f) == sizeof(header);
+	ok = ok && amp_resume_write_blob(f, ctx->station_id);
+	ok = ok && amp_resume_write_blob(f, ctx->autoplay.station_id);
+	for (int i = 0; ok && i < count; i++) {
+		const ampapi_song_t *s = &songs[i];
+		ok = amp_resume_write_blob(f, s->id) &&
+			 amp_resume_write_blob(f, s->play_id) &&
+			 amp_resume_write_blob(f, s->album_id) &&
+			 amp_resume_write_blob(f, s->title) &&
+			 amp_resume_write_blob(f, s->artist) &&
+			 amp_resume_write_blob(f, s->album) &&
+			 amp_resume_write_blob(f, s->artwork) &&
+			 amp_resume_write_blob(f, s->preview) &&
+			 amp_resume_write_u32(f, (uint32_t)s->duration_ms) &&
+			 amp_resume_write_u32(f, (uint32_t)s->track_count) &&
+			 amp_resume_write_u32(f, (uint32_t)(s->added_key & 0xffffffffull)) &&
+			 amp_resume_write_u32(f, (uint32_t)(s->added_key >> 32));
+	}
+	for (int i = 0; ok && i < seen_count; i++) {
+		ok = amp_resume_write_blob(f, ctx->autoplay.seen_ids[i]);
+	}
+	if (ok && (fflush(f) != 0 || fsync(fileno(f)) != 0)) {
+		ok = false;
+	}
+	if (fclose(f) != 0) {
+		ok = false;
+	}
+	if (!ok) {
+		unlink(tmp);
+		return false;
+	}
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+static bool amp_resume_queue_load(ampapi_song_t **songs_out, int *count_out,
+                                  ampstream_resume_context_t *ctx_out, uint32_t *fingerprint_out) {
+	*songs_out = NULL;
+	*count_out = 0;
+	if (!ctx_out || !fingerprint_out) {
+		return false;
+	}
+	memset(ctx_out, 0, sizeof(*ctx_out));
+	*fingerprint_out = 0;
+	char path[900];
+	if (!amp_resume_path(path, sizeof(path), "ampresume.q")) {
+		return false;
+	}
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return false;
+	}
+	uint8_t header[36] = {0};
+	bool ok = fread(header, 1, sizeof(header), f) == sizeof(header) &&
+			  memcmp(header, AMP_CACHE_RESUME_QUEUE_MAGIC, 8) == 0 &&
+			  amp_le32_get(header + 8) == AMP_CACHE_RESUME_QUEUE_VERSION;
+	uint32_t count = amp_le32_get(header + 12);
+	uint32_t flags = amp_le32_get(header + 16);
+	uint32_t mode = amp_le32_get(header + 20);
+	uint32_t seen_count = amp_le32_get(header + 24);
+	uint32_t seen_next = amp_le32_get(header + 28);
+	uint32_t fingerprint = amp_le32_get(header + 32);
+	ok = ok && count > 0 && count <= AMP_QUEUE_MAX && seen_count <= AMPAUTOPLAY_SEEN &&
+		 seen_next < AMPAUTOPLAY_SEEN;
+	if (!ok) {
+		fclose(f);
+		return false;
+	}
+	ampstream_resume_context_t ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.playback_mode = mode <= 4u ? (int)mode : 0;
+	ctx.ordered = (flags & AMP_RESUME_FLAG_ORDERED) != 0;
+	ctx.custom = (flags & AMP_RESUME_FLAG_CUSTOM) != 0;
+	ctx.station = (flags & AMP_RESUME_FLAG_STATION) != 0;
+	ctx.autoplay.enabled = (flags & AMP_RESUME_FLAG_AUTOPLAY_ENABLED) != 0;
+	ctx.autoplay.station_active = (flags & AMP_RESUME_FLAG_AUTOPLAY_STATION) != 0;
+	ok = amp_resume_read_blob(f, ctx.station_id, sizeof(ctx.station_id)) &&
+		 amp_resume_read_blob(f, ctx.autoplay.station_id, sizeof(ctx.autoplay.station_id));
+	ampapi_song_t *songs = ok ? calloc(count, sizeof(*songs)) : NULL;
+	if (ok && !songs) {
+		ok = false;
+	}
+	for (uint32_t i = 0; ok && i < count; i++) {
+		ampapi_song_t *s = &songs[i];
+		ok = amp_resume_read_blob(f, s->id, sizeof(s->id)) &&
+			 amp_resume_read_blob(f, s->play_id, sizeof(s->play_id)) &&
+			 amp_resume_read_blob(f, s->album_id, sizeof(s->album_id)) &&
+			 amp_resume_read_blob(f, s->title, sizeof(s->title)) &&
+			 amp_resume_read_blob(f, s->artist, sizeof(s->artist)) &&
+			 amp_resume_read_blob(f, s->album, sizeof(s->album)) &&
+			 amp_resume_read_blob(f, s->artwork, sizeof(s->artwork)) &&
+			 amp_resume_read_blob(f, s->preview, sizeof(s->preview));
+		uint32_t duration_ms = 0, track_count = 0, added_lo = 0, added_hi = 0;
+		if (ok) {
+			ok = amp_resume_read_u32(f, &duration_ms) && amp_resume_read_u32(f, &track_count) &&
+				 amp_resume_read_u32(f, &added_lo) && amp_resume_read_u32(f, &added_hi);
+		}
+		if (ok) {
+			s->duration_ms = (int)duration_ms;
+			s->track_count = (int)track_count;
+			s->added_key = ((unsigned long long)added_hi << 32) | (unsigned long long)added_lo;
+			ok = song_play_id(s)[0] != '\0';
+		}
+	}
+	int saved_seen = (int)seen_count;
+	for (int i = 0; ok && i < saved_seen; i++) {
+		ok = amp_resume_read_blob(f, ctx.autoplay.seen_ids[i], sizeof(ctx.autoplay.seen_ids[i]));
+	}
+	fclose(f);
+	if (!ok) {
+		free(songs);
+		return false;
+	}
+	ctx.autoplay.seen_count = saved_seen;
+	ctx.autoplay.seen_next = (int)seen_next;
+	*songs_out = songs;
+	*count_out = (int)count;
+	*ctx_out = ctx;
+	*fingerprint_out = fingerprint;
+	return true;
+}
+
+static uint32_t amp_resume_fingerprint_order(const char paths[][AMP_PATH_MAX], int count,
+                                             const ampstream_resume_context_t *ctx) {
+	uint32_t h = 2166136261u;
+	h = amp_hash_u32(h, (uint32_t)count);
+	for (int i = 0; i < count; i++) {
+		h = amp_hash_str(h, paths[i]);
+	}
+	return amp_hash_context(h, ctx);
+}
+
+static bool ampstream_resume_snapshot(const char paths[][AMP_PATH_MAX], int path_count,
+                                      int order_selected, const char *current_file,
+                                      ampapi_song_t **songs_out, int *count_out, int *selected_out) {
+	*songs_out = NULL;
+	*count_out = 0;
+	*selected_out = 0;
+	pthread_mutex_lock(&lock);
+	if (!queue || queue_count <= 0) {
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+	if (paths && path_count > 0) {
+		ampapi_song_t *copy = calloc((size_t)path_count, sizeof(*copy));
+		if (copy) {
+			int filled = 0;
+			int selected = -1, fallback = -1;
+			for (int i = 0; i < path_count; i++) {
+				int index = index_of(paths[i]);
+				if (index < 0) {
+					continue;
+				}
+				copy[filled] = queue[index].song;
+				if (current_file && current_file[0] && strcmp(paths[i], current_file) == 0) {
+					selected = filled;
+				}
+				if (i == order_selected && fallback < 0) {
+					fallback = filled;
+				}
+				filled++;
+			}
+			if (filled > 0) {
+				if (selected < 0) {
+					selected = fallback >= 0 ? fallback : 0;
+				}
+				*songs_out = copy;
+				*count_out = filled;
+				*selected_out = selected;
+				pthread_mutex_unlock(&lock);
+				return true;
+			}
+			free(copy);
+		}
+	}
+	ampapi_song_t *copy = calloc((size_t)queue_count, sizeof(*copy));
+	if (!copy) {
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+	for (int i = 0; i < queue_count; i++) {
+		copy[i] = queue[i].song;
+	}
+	int selected = index_of(current_file);
+	if (selected < 0) {
+		selected = 0;
+	}
+	*songs_out = copy;
+	*count_out = queue_count;
+	*selected_out = selected;
+	pthread_mutex_unlock(&lock);
 	return true;
 }
 
@@ -4289,10 +4659,88 @@ void ampstream_resume_note(const char *file, bool active, double position, doubl
 	if (due) {
 		double duration = total > 0.0 ? total : (double)song.duration_ms / 1000.0;
 		if (duration <= 0.0 || position < duration - 1.0) {
-			if (amp_resume_save(&song, position, duration)) {
+			ampstream_resume_context_t ctx;
+			memset(&ctx, 0, sizeof(ctx));
+			if (resume_context_cb) {
+				resume_context_cb(&ctx);
+			}
+			char(*order)[AMP_PATH_MAX] = NULL;
+			int order_count = 0, order_selected = -1;
+			if (resume_order_cb) {
+				order = calloc(AMP_QUEUE_MAX, sizeof(*order));
+				if (order) {
+					int selected = -1;
+					int n = resume_order_cb(order, AMP_QUEUE_MAX, &selected);
+					if (n > 0 && n <= AMP_QUEUE_MAX) {
+						order_count = n;
+						order_selected = selected;
+					} else {
+						free(order);
+						order = NULL;
+					}
+				}
+			}
+			uint32_t fingerprint = 0;
+			int saved_count = 0;
+			int selected = 0;
+			if (order) {
+				fingerprint = amp_resume_fingerprint_order(order, order_count, &ctx);
+				saved_count = order_count;
+				bool found = false;
+				for (int i = 0; i < order_count; i++) {
+					if (strcmp(order[i], file) == 0) {
+						selected = i;
+						found = true;
+						break;
+					}
+				}
+				if (!found && order_selected >= 0 && order_selected < order_count) {
+					selected = order_selected;
+				}
+			} else {
+				pthread_mutex_lock(&lock);
+				fingerprint = amp_hash_queue_locked(2166136261u);
+				fingerprint = amp_hash_context(fingerprint, &ctx);
+				saved_count = queue ? queue_count : 0;
+				selected = index_of(file);
+				if (selected < 0) {
+					selected = 0;
+				}
+				pthread_mutex_unlock(&lock);
+			}
+			bool sidecar_ok = saved_count > 0;
+			if (sidecar_ok && (!resume_sidecar_valid || resume_sidecar_hash != fingerprint ||
+							   resume_sidecar_count != saved_count)) {
+				ampapi_song_t *songs = NULL;
+				int count = 0, saved_selected = 0;
+				if (ampstream_resume_snapshot(order, order_count, order_selected, file, &songs,
+											  &count, &saved_selected) &&
+					songs && count > 0) {
+					if (amp_resume_queue_save(songs, count, &ctx, fingerprint)) {
+						resume_sidecar_valid = true;
+						resume_sidecar_hash = fingerprint;
+						resume_sidecar_count = count;
+						saved_count = count;
+						selected = saved_selected;
+					} else {
+						sidecar_ok = false;
+						resume_sidecar_valid = false;
+					}
+					free(songs);
+				} else {
+					sidecar_ok = false;
+					resume_sidecar_valid = false;
+				}
+			}
+			if (!sidecar_ok) {
+				saved_count = 0;
+				fingerprint = 0;
+			}
+			if (amp_resume_save_bin(&song, position, duration, selected, saved_count, fingerprint)) {
 				resume_last_pos = position;
 				resume_last_write_ms = now;
 			}
+			free(order);
 		}
 	}
 	pthread_mutex_unlock(&resume_lock);
@@ -4300,9 +4748,75 @@ void ampstream_resume_note(const char *file, bool active, double position, doubl
 
 bool ampstream_resume_peek(ampapi_song_t *song, double *position, double *duration) {
 	pthread_mutex_lock(&resume_lock);
-	bool ok = amp_resume_load(song, position, duration);
+	amp_resume_bin_t bin;
+	bool ok = amp_resume_load_bin(&bin);
+	if (ok) {
+		if (song) {
+			*song = bin.song;
+		}
+		if (position) {
+			*position = bin.position;
+		}
+		if (duration) {
+			*duration = bin.duration;
+		}
+	}
 	pthread_mutex_unlock(&resume_lock);
 	return ok;
+}
+
+bool ampstream_resume_read(ampstream_resume_t *resume) {
+	if (!resume) {
+		return false;
+	}
+	memset(resume, 0, sizeof(*resume));
+	pthread_mutex_lock(&resume_lock);
+	amp_resume_bin_t bin;
+	bool ok = amp_resume_load_bin(&bin);
+	if (!ok) {
+		pthread_mutex_unlock(&resume_lock);
+		return false;
+	}
+	resume->position = bin.position;
+	resume->duration = bin.duration;
+	if (bin.version >= 2u && bin.queue_count > 0) {
+		ampapi_song_t *songs = NULL;
+		int count = 0;
+		ampstream_resume_context_t ctx;
+		uint32_t fingerprint = 0;
+		if (amp_resume_queue_load(&songs, &count, &ctx, &fingerprint) && songs && count > 0 &&
+			(uint32_t)count == bin.queue_count && fingerprint == bin.queue_hash &&
+			bin.current_index < (uint32_t)count) {
+			resume->songs = songs;
+			resume->count = count;
+			resume->selected = (int)bin.current_index;
+			resume->has_context = true;
+			resume->context = ctx;
+			pthread_mutex_unlock(&resume_lock);
+			return true;
+		}
+		free(songs);
+	}
+	ampapi_song_t *one = calloc(1, sizeof(*one));
+	if (!one) {
+		pthread_mutex_unlock(&resume_lock);
+		return false;
+	}
+	one[0] = bin.song;
+	resume->songs = one;
+	resume->count = 1;
+	resume->selected = 0;
+	resume->has_context = false;
+	pthread_mutex_unlock(&resume_lock);
+	return true;
+}
+
+void ampstream_resume_free(ampstream_resume_t *resume) {
+	if (!resume) {
+		return;
+	}
+	free(resume->songs);
+	memset(resume, 0, sizeof(*resume));
 }
 
 void ampstream_resume_clear(void) {
