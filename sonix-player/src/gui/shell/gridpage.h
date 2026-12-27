@@ -98,10 +98,10 @@ bool gridpage_transition_active(void);
 
 // The way back from a page opened with gridpage_transition_open/action: when
 // `current_screen` was opened from `previous_screen` with one of those calls,
-// fades the destination to its background, loads `previous_screen` through
-// `show_previous`, then shrinks a tile-shaped card back to the originating tile
-// and fades it out. Returns false without calling show_previous when there is no
-// matching forward transition (or while another transition is running).
+// loads `previous_screen` through `show_previous` and cross-fades its opacity
+// over a snapshot of the page being left (eased in). Returns false without
+// calling show_previous when there is no matching forward transition (or while
+// another transition is running).
 bool gridpage_transition_back(lv_obj_t *current_screen, lv_obj_t *previous_screen,
 			      void (*show_previous)(void *user), void *user);
 

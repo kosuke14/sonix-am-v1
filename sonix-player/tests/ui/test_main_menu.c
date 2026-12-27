@@ -819,21 +819,17 @@ static void check_transition(lv_obj_t *grid) {
 	assert(!gridpage_transition_active());
 	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
 
-	// Going back from a page opened by the tile transition reverses it: the
-	// destination fades into its background, the previous page loads underneath,
-	// and the card shrinks back to the originating tile before fading out.
+	// Going back from a page opened by the tile transition cross-fades it:
+	// the previous page loads underneath a snapshot of the page being left, whose
+	// opacity fades out with an ease-in curve.
 	gridpage_transition_set_instant(false);
 	assert(gridpage_transition_back(streaming_screen, main_menu_screen, test_show_previous_cb, main_menu_screen));
 	assert(gridpage_transition_active());
-	assert(lv_screen_active() == streaming_screen);
+	assert(lv_screen_active() == main_menu_screen);
 	lv_tick_inc(TRANSITION_CHECK_STEP);
 	lv_timer_handler();
-	assert(lv_screen_active() == main_menu_screen);
 	assert(gridpage_transition_active());
-	lv_tick_inc(320);
-	lv_timer_handler();
-	assert(gridpage_transition_active());
-	lv_tick_inc(120);
+	lv_tick_inc(220);
 	lv_timer_handler();
 	assert(!gridpage_transition_active());
 	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
@@ -856,6 +852,35 @@ static void check_transition(lv_obj_t *grid) {
 	lv_timer_handler();
 	assert(!gridpage_transition_active());
 	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+
+	// Turning animations off makes both directions immediate: a forward tile
+	// tap skips its card, and a page with a remembered origin returns without a
+	// cross-fade overlay.
+	config_set_bool("ui", "animations", false);
+	lv_screen_load(main_menu_screen);
+	lv_obj_update_layout(main_menu_screen);
+	lv_obj_send_event(lv_obj_get_child(grid, 1), LV_EVENT_CLICKED, NULL);
+	assert(lv_screen_active() == streaming_screen);
+	assert(!gridpage_transition_active());
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+	lv_screen_load(main_menu_screen);
+	config_set_bool("ui", "animations", true);
+	gridpage_transition_set_instant(false);
+	lv_obj_update_layout(main_menu_screen);
+	lv_obj_send_event(lv_obj_get_child(grid, 1), LV_EVENT_CLICKED, NULL);
+	assert(gridpage_transition_active());
+	lv_tick_inc(320);
+	lv_timer_handler();
+	assert(lv_screen_active() == streaming_screen);
+	lv_tick_inc(150);
+	lv_timer_handler();
+	assert(!gridpage_transition_active());
+	config_set_bool("ui", "animations", false);
+	assert(gridpage_transition_back(streaming_screen, main_menu_screen, test_show_previous_cb, main_menu_screen));
+	assert(lv_screen_active() == main_menu_screen);
+	assert(!gridpage_transition_active());
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+	config_set_bool("ui", "animations", true);
 
 	gridpage_transition_set_instant(true);
 	lv_screen_load(main_menu_screen);
@@ -1017,6 +1042,31 @@ int main(int argc, char **argv) {
 	lv_obj_send_event(swipe_home_toggle, LV_EVENT_VALUE_CHANGED, NULL);
 	assert(gestures_swipe_up_home());
 	assert(config_get_bool("ui", "swipe_up_home", false));
+
+	/* The UI animations toggle is on by default, and off makes a tile open its
+	 * page immediately rather than growing a transition card. */
+	assert(config_get_bool("ui", "animations", true));
+	lv_obj_t *animations_label = find_label(appearance_screen, tr("appearance_ui_animations"));
+	assert(animations_label);
+	assert(find_label(appearance_screen, tr("appearance_ui_animations_note")));
+	lv_obj_t *animations_toggle = child_of_type(lv_obj_get_parent(animations_label), &lv_switch_class);
+	assert(animations_toggle && lv_obj_has_state(animations_toggle, LV_STATE_CHECKED));
+	lv_obj_set_state(animations_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(animations_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(!config_get_bool("ui", "animations", true));
+	gridpage_transition_set_instant(false);
+	lv_screen_load(main_menu_screen);
+	lv_obj_update_layout(main_menu_screen);
+	unsigned int layer_children = lv_obj_get_child_count(lv_layer_top());
+	lv_obj_send_event(lv_obj_get_child(grid, 1), LV_EVENT_CLICKED, NULL);
+	assert(lv_screen_active() == streaming_screen);
+	assert(!gridpage_transition_active());
+	assert(lv_obj_get_child_count(lv_layer_top()) == layer_children);
+	lv_screen_load(main_menu_screen);
+	gridpage_transition_set_instant(true);
+	lv_obj_set_state(animations_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(animations_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(config_get_bool("ui", "animations", false));
 
 	lv_obj_t *books_label = find_label(appearance_screen, tr("appearance_home_books"));
 	assert(books_label);

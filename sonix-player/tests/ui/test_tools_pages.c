@@ -1035,6 +1035,7 @@ static void check_strings(const char *language_dir) {
 		"badapple", "addon_badapple_note", "badapple_missing_files", "badapple_unsupported",
 		"badapple_play_failed", "badapple_loop_title", "badapple_loop_note",
 		"badapple_loop_yes", "badapple_loop_no",
+		"appearance_ui_animations", "appearance_ui_animations_note",
 		"calculator", "calculator_error", "notes", "notes_new", "notes_empty",
 		"notes_more", "notes_placeholder", "notes_saved", "notes_cannot_save",
 		"notes_cannot_open", "notes_too_long", "music_years", "music_most_played",
@@ -3142,6 +3143,7 @@ static void check_vault_page(gui_config_t *cfg, const char *tag) {
 	vault_press_key(lv_obj_get_parent(ok));
 	// The confirmation's action runs on the next tick, once the card is down.
 	for (int i = 0; i < 8 && vault_list_has("Wi-Fi 6"); i++) {
+		lv_tick_inc(250);
 		lv_timer_handler();
 	}
 	lv_obj_update_layout(vault_screen);
@@ -3216,6 +3218,7 @@ static void check_vault_page(gui_config_t *cfg, const char *tag) {
 	assert(ok);
 	vault_press_key(lv_obj_get_parent(ok));
 	for (int i = 0; i < 8 && vault_exists(path); i++) {
+		lv_tick_inc(250);
 		lv_timer_handler();
 	}
 	assert(!vault_exists(path));

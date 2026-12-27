@@ -70,6 +70,7 @@ static lv_obj_t *main_menu_books_toggle;
 static lv_obj_t *main_menu_browse_toggle;
 static lv_obj_t *stock_gestures_toggle;
 static lv_obj_t *swipe_up_home_toggle;
+static lv_obj_t *ui_animations_toggle;
 static lv_obj_t *battery_percent_toggle;
 static lv_obj_t *rounded_corners_toggle;
 static lv_obj_t *rounded_corners_card; // the toggle and, while it is on, the slider under it
@@ -168,6 +169,12 @@ static void stock_gestures_cb(lv_event_t *e) {
 static void swipe_up_home_cb(lv_event_t *e) {
 	(void)e;
 	gestures_set_swipe_up_home(lv_obj_has_state(swipe_up_home_toggle, LV_STATE_CHECKED));
+}
+
+static void ui_animations_cb(lv_event_t *e) {
+	(void)e;
+	config_set_bool("ui", "animations", lv_obj_has_state(ui_animations_toggle, LV_STATE_CHECKED));
+	config_save();
 }
 
 static void main_menu_books_cb(lv_event_t *e) {
@@ -1488,6 +1495,19 @@ void appearance_init(gui_config_t *cfg) {
 	lv_obj_add_style(swipe_up_home_note, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(swipe_up_home_note, &font_ui_22, 0);
 	lv_label_set_text(swipe_up_home_note, tr("appearance_swipe_up_home_note"));
+
+	// The tile/return transitions and the prompt card motion. On by default;
+	// off, every screen change and dialog appears at once.
+	settingsrow_toggle(container, "appearance_ui_animations", &ui_animations_toggle, ui_animations_cb);
+	if (config_get_bool("ui", "animations", true)) {
+		lv_obj_add_state(ui_animations_toggle, LV_STATE_CHECKED);
+	}
+	lv_obj_t *ui_animations_note = lv_label_create(container);
+	lv_label_set_long_mode(ui_animations_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(ui_animations_note, lv_pct(100));
+	lv_obj_add_style(ui_animations_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(ui_animations_note, &font_ui_22, 0);
+	lv_label_set_text(ui_animations_note, tr("appearance_ui_animations_note"));
 
 	settingsrow_toggle(container, "appearance_home_books", &main_menu_books_toggle, main_menu_books_cb);
 	if (main_menu_books()) lv_obj_add_state(main_menu_books_toggle, LV_STATE_CHECKED);

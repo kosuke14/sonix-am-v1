@@ -6,6 +6,7 @@
 #include "src/gui/board_profile.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/theme.h"
+#include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 
 // The dialog is built once and reused: on a device with 64 MB and no
@@ -30,13 +31,96 @@ static void (*pending_cancel)(void *user);
 static void *pending_cancel_user;
 static char pending_cancel_label[64];
 
+// Prompt motion: the card grows from half size at the centre while fading in,
+// and leaves the same way in reverse. The animation is one integer progress
+// variable (0..PROMPT_PROGRESS_MAX) applied to the card transform, its opacity
+// and the dimmed backdrop together, so it stays cheap on the V1.
+#define PROMPT_ANIM_MS 200
+#define PROMPT_PROGRESS_MAX 1024
+#define PROMPT_SCALE_FROM 128 // 0.5x, LV_SCALE_NONE (256) is full size
+#define PROMPT_VEIL_OPA LV_OPA_60
+
+static bool closing;
+static void (*pending_close_async)(void *);
+
 static void refresh_theme(void);
 
-void confirm_close(void) {
+static bool prompt_animations_enabled(void) { return config_get_bool("ui", "animations", true); }
+
+static void confirm_apply_progress(int32_t value) {
+	if (!veil || !card) {
+		return;
+	}
+	if (value < 0) {
+		value = 0;
+	} else if (value > PROMPT_PROGRESS_MAX) {
+		value = PROMPT_PROGRESS_MAX;
+	}
+	int32_t scale = PROMPT_SCALE_FROM + (LV_SCALE_NONE - PROMPT_SCALE_FROM) * value / PROMPT_PROGRESS_MAX;
+	lv_obj_set_style_transform_scale(card, scale, 0);
+	lv_opa_t card_opa = (lv_opa_t)((value * LV_OPA_COVER) / PROMPT_PROGRESS_MAX);
+	lv_obj_set_style_opa(card, card_opa, 0);
+	lv_opa_t veil_opa = (lv_opa_t)((value * PROMPT_VEIL_OPA) / PROMPT_PROGRESS_MAX);
+	lv_obj_set_style_bg_opa(veil, veil_opa, 0);
+}
+
+static void confirm_anim_exec_cb(void *var, int32_t value) {
+	(void)var;
+	confirm_apply_progress(value);
+}
+
+static void confirm_finish_close(void) {
+	closing = false;
 	if (veil) {
 		lv_obj_set_hidden(veil, true);
 	}
+	confirm_apply_progress(PROMPT_PROGRESS_MAX);
+	void (*async_cb)(void *) = pending_close_async;
+	pending_close_async = NULL;
+	if (async_cb) {
+		lv_async_call(async_cb, NULL);
+	}
 }
+
+static void confirm_close_done_cb(lv_anim_t *a) {
+	(void)a;
+	if (closing) {
+		confirm_finish_close();
+	}
+}
+
+static void confirm_close_with_async(void (*async_cb)(void *)) {
+	if (!veil) {
+		return;
+	}
+	if (lv_obj_is_hidden(veil)) {
+		if (async_cb) {
+			lv_async_call(async_cb, NULL);
+		}
+		return;
+	}
+	if (closing) {
+		return;
+	}
+	closing = true;
+	pending_close_async = async_cb;
+	lv_anim_delete(card, confirm_anim_exec_cb);
+	if (!prompt_animations_enabled()) {
+		confirm_finish_close();
+		return;
+	}
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, card);
+	lv_anim_set_exec_cb(&a, confirm_anim_exec_cb);
+	lv_anim_set_values(&a, PROMPT_PROGRESS_MAX, 0);
+	lv_anim_set_duration(&a, PROMPT_ANIM_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
+	lv_anim_set_completed_cb(&a, confirm_close_done_cb);
+	lv_anim_start(&a);
+}
+
+void confirm_close(void) { confirm_close_with_async(NULL); }
 
 bool confirm_visible(void) { return veil && !lv_obj_is_hidden(veil); }
 
@@ -70,9 +154,11 @@ static void run_pending_cancel_cb(void *unused) {
 
 static void cancel_cb(lv_event_t *e) {
 	(void)e;
+	if (!confirm_visible() || closing) {
+		return;
+	}
 	if (pending_cancel) {
-		confirm_close();
-		lv_async_call(run_pending_cancel_cb, NULL);
+		confirm_close_with_async(run_pending_cancel_cb);
 		return;
 	}
 	pending_action = NULL;
@@ -82,8 +168,10 @@ static void cancel_cb(lv_event_t *e) {
 
 static void ok_cb(lv_event_t *e) {
 	(void)e;
-	confirm_close();
-	lv_async_call(run_pending_cb, NULL);
+	if (!confirm_visible() || closing) {
+		return;
+	}
+	confirm_close_with_async(run_pending_cb);
 }
 
 // Taps on the dark surround are swallowed, not treated as a "no": a scan or a
@@ -152,6 +240,8 @@ void confirm_init(gui_config_t *cfg) {
 	lv_obj_set_width(card, CARD_W < max_card_w ? CARD_W : max_card_w);
 	lv_obj_set_height(card, LV_SIZE_CONTENT);
 	lv_obj_center(card);
+	lv_obj_set_style_transform_pivot_x(card, lv_pct(50), 0);
+	lv_obj_set_style_transform_pivot_y(card, lv_pct(50), 0);
 	lv_obj_add_style(card, &theme_style_card, 0);
 	lv_obj_set_style_radius(card, bp_pick(14, 18), 0);
 	lv_obj_set_style_border_width(card, 0, 0);
@@ -191,6 +281,7 @@ void confirm_init(gui_config_t *cfg) {
 	ok_btn = make_button(buttons, "ok", true, ok_cb, &ok_label);
 
 	theme_register_refresh(refresh_theme);
+	confirm_apply_progress(PROMPT_PROGRESS_MAX);
 }
 
 // The card is built once, under whichever theme was active at startup, and the
@@ -211,16 +302,16 @@ static void refresh_theme(void) {
 	}
 }
 
-void confirm_show(const char *title, const char *message, const char *ok_text, void (*on_ok)(void *user),
-				  void *user) {
-	confirm_show_with_cancel(title, message, ok_text, on_ok, user, NULL, NULL, NULL);
-}
-
-void confirm_show_with_cancel(const char *title, const char *message, const char *ok_text, void (*on_ok)(void *user),
-							  void *user, const char *cancel_text, void (*on_cancel)(void *user), void *cancel_user) {
+static void confirm_show_internal(const char *title, const char *message, const char *ok_text,
+								  void (*on_ok)(void *user), void *user, const char *cancel_text,
+								  void (*on_cancel)(void *user), void *cancel_user, bool show_cancel) {
 	if (!veil) {
 		return;
 	}
+
+	lv_anim_delete(card, confirm_anim_exec_cb);
+	closing = false;
+	pending_close_async = NULL;
 
 	pending_action = on_ok;
 	pending_user = user;
@@ -259,20 +350,42 @@ void confirm_show_with_cancel(const char *title, const char *message, const char
 	refresh_theme();
 
 	if (cancel_btn) {
-		lv_obj_set_hidden(cancel_btn, false);
+		lv_obj_set_hidden(cancel_btn, !show_cancel);
 	}
 
 	theme_glass_dialog(card); // opaque frost under Liquid Glass, never see-through
 	lv_obj_set_hidden(veil, false);
 	lv_obj_move_foreground(veil);
+	lv_obj_update_layout(card);
+
+	if (!prompt_animations_enabled()) {
+		confirm_apply_progress(PROMPT_PROGRESS_MAX);
+		return;
+	}
+	confirm_apply_progress(0);
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, card);
+	lv_anim_set_exec_cb(&a, confirm_anim_exec_cb);
+	lv_anim_set_values(&a, 0, PROMPT_PROGRESS_MAX);
+	lv_anim_set_duration(&a, PROMPT_ANIM_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+	lv_anim_start(&a);
+}
+
+void confirm_show(const char *title, const char *message, const char *ok_text, void (*on_ok)(void *user),
+				  void *user) {
+	confirm_show_with_cancel(title, message, ok_text, on_ok, user, NULL, NULL, NULL);
+}
+
+void confirm_show_with_cancel(const char *title, const char *message, const char *ok_text, void (*on_ok)(void *user),
+							  void *user, const char *cancel_text, void (*on_cancel)(void *user), void *cancel_user) {
+	confirm_show_internal(title, message, ok_text, on_ok, user, cancel_text, on_cancel, cancel_user, true);
 }
 
 void confirm_notice(const char *title, const char *message) {
-	confirm_show(title, message, "ok", NULL, NULL);
 	// A notice has nothing to cancel: there is one way out and it is the same
 	// as the other one. Two buttons that do the same thing ask a question that
 	// was never put.
-	if (cancel_btn) {
-		lv_obj_set_hidden(cancel_btn, true);
-	}
+	confirm_show_internal(title, message, "ok", NULL, NULL, NULL, NULL, NULL, false);
 }

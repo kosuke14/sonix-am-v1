@@ -17,6 +17,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/streaming/jellyfin_icon.h"
 #include "src/gui/streaming/soundcloud_icon.h"
+#include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 
 #define GRID_GAP 14
@@ -73,7 +74,7 @@ static gridpage_theme_page_t *gridpage_theme_page_for(lv_obj_t *grid);
 #define TRANSITION_PROGRESS_MAX 1024
 #define TRANSITION_EXPAND_MS 300
 #define TRANSITION_FADE_MS 100
-#define TRANSITION_BACK_FADE_IN_MS 80
+#define TRANSITION_BACK_MS 280
 #define TRANSITION_BACK_ORIGINS_MAX 12
 
 static bool transition_instant;
@@ -89,26 +90,18 @@ static lv_color_t transition_to_color;
 typedef struct {
 	lv_obj_t *screen;
 	lv_obj_t *from_page;
-	lv_area_t from;
-	int radius;
-	lv_color_t color;
 } transition_back_origin_t;
 
 static transition_back_origin_t transition_back_origins[TRANSITION_BACK_ORIGINS_MAX];
 static int transition_back_next;
-static void (*transition_back_show)(void *user);
-static void *transition_back_user;
-static lv_area_t transition_back_from;
-static lv_area_t transition_back_to;
-static int transition_back_radius;
-static lv_color_t transition_back_color;
-static lv_color_t transition_back_bg;
 
 static bool transition_tap_blocked(void) {
 	return player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active();
 }
 
 bool gridpage_transition_active(void) { return transition_overlay != NULL; }
+
+static bool transition_animations_enabled(void) { return config_get_bool("ui", "animations", true); }
 
 // Headless UI suites call this so a synthetic click lands on its destination
 // synchronously, the way switch_screen() always has in those tests.
@@ -200,9 +193,6 @@ static void transition_remember(lv_obj_t *from_page, lv_obj_t *to_screen) {
 	}
 	entry->screen = to_screen;
 	entry->from_page = from_page;
-	entry->from = transition_from;
-	entry->radius = transition_from_radius;
-	entry->color = transition_from_color;
 }
 
 static transition_back_origin_t *transition_take_origin(lv_obj_t *current_screen, lv_obj_t *previous_screen) {
@@ -218,95 +208,17 @@ static transition_back_origin_t *transition_take_origin(lv_obj_t *current_screen
 	return NULL;
 }
 
-static void transition_back_apply(int32_t value) {
-	if (!transition_overlay) {
-		return;
-	}
-	if (value < 0) {
-		value = 0;
-	} else if (value > TRANSITION_PROGRESS_MAX) {
-		value = TRANSITION_PROGRESS_MAX;
-	}
-	int32_t from_w = lv_area_get_width(&transition_back_from);
-	int32_t from_h = lv_area_get_height(&transition_back_from);
-	int32_t to_w = lv_area_get_width(&transition_back_to);
-	int32_t to_h = lv_area_get_height(&transition_back_to);
-	int32_t x = transition_back_from.x1 + (transition_back_to.x1 - transition_back_from.x1) * value / TRANSITION_PROGRESS_MAX;
-	int32_t y = transition_back_from.y1 + (transition_back_to.y1 - transition_back_from.y1) * value / TRANSITION_PROGRESS_MAX;
-	int32_t w = from_w + (to_w - from_w) * value / TRANSITION_PROGRESS_MAX;
-	int32_t h = from_h + (to_h - from_h) * value / TRANSITION_PROGRESS_MAX;
-	int32_t radius = transition_back_radius - transition_back_radius * value / TRANSITION_PROGRESS_MAX;
-	uint8_t mix = (uint8_t)((value * 255 + TRANSITION_PROGRESS_MAX / 2) / TRANSITION_PROGRESS_MAX);
-	lv_color_t color = lv_color_mix(transition_back_bg, transition_back_color, mix);
-	lv_obj_set_pos(transition_overlay, x, y);
-	lv_obj_set_size(transition_overlay, LV_MAX(1, w), LV_MAX(1, h));
-	lv_obj_set_style_radius(transition_overlay, radius, 0);
-	lv_obj_set_style_bg_color(transition_overlay, color, 0);
-	lv_obj_set_style_opa(transition_overlay, LV_OPA_COVER, 0);
-}
-
-static void transition_back_shrink_exec_cb(void *var, int32_t value) {
-	if (var != transition_overlay) {
-		return;
-	}
-	transition_back_apply(value);
-}
-
-static void transition_back_fade_out_done_cb(lv_anim_t *a) {
-	lv_obj_t *overlay = (lv_obj_t *)a->var;
-	if (overlay == transition_overlay) {
-		transition_overlay = NULL;
-		lv_obj_delete(overlay);
-	}
-}
-
-static void transition_back_shrink_done_cb(lv_anim_t *a) {
+static void transition_back_finish_done_cb(lv_anim_t *a) {
 	lv_obj_t *overlay = (lv_obj_t *)a->var;
 	if (overlay != transition_overlay) {
 		return;
 	}
-	lv_anim_t fade;
-	lv_anim_init(&fade);
-	lv_anim_set_var(&fade, overlay);
-	lv_anim_set_exec_cb(&fade, transition_fade_exec_cb);
-	lv_anim_set_values(&fade, LV_OPA_COVER, LV_OPA_TRANSP);
-	lv_anim_set_duration(&fade, TRANSITION_FADE_MS);
-	lv_anim_set_path_cb(&fade, lv_anim_path_ease_out);
-	lv_anim_set_completed_cb(&fade, transition_back_fade_out_done_cb);
-	lv_anim_start(&fade);
-}
-
-static void transition_back_fade_in_done_cb(lv_anim_t *a) {
-	lv_obj_t *overlay = (lv_obj_t *)a->var;
-	if (overlay != transition_overlay) {
-		return;
+	lv_draw_buf_t *snapshot = lv_obj_get_user_data(overlay);
+	transition_overlay = NULL;
+	lv_obj_delete(overlay);
+	if (snapshot) {
+		lv_draw_buf_destroy(snapshot);
 	}
-	void (*show)(void *) = transition_back_show;
-	void *user = transition_back_user;
-	transition_back_show = NULL;
-	transition_back_user = NULL;
-	if (show) {
-		show(user);
-	}
-	if (overlay != transition_overlay) {
-		return;
-	}
-	lv_obj_set_pos(overlay, transition_back_to.x1, transition_back_to.y1);
-	lv_obj_set_size(overlay, lv_area_get_width(&transition_back_to), lv_area_get_height(&transition_back_to));
-	lv_obj_set_style_radius(overlay, 0, 0);
-	lv_obj_set_style_bg_color(overlay, transition_back_bg, 0);
-	lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);
-	lv_obj_move_foreground(overlay);
-
-	lv_anim_t shrink;
-	lv_anim_init(&shrink);
-	lv_anim_set_var(&shrink, overlay);
-	lv_anim_set_exec_cb(&shrink, transition_back_shrink_exec_cb);
-	lv_anim_set_values(&shrink, TRANSITION_PROGRESS_MAX, 0);
-	lv_anim_set_duration(&shrink, TRANSITION_EXPAND_MS);
-	lv_anim_set_path_cb(&shrink, transition_path_ease_out_quart);
-	lv_anim_set_completed_cb(&shrink, transition_back_shrink_done_cb);
-	lv_anim_start(&shrink);
 }
 
 static void transition_destroy(void) {
@@ -387,7 +299,7 @@ static void transition_start(lv_obj_t *origin, lv_obj_t *target, void (*action)(
 	if (!target && !action) {
 		return;
 	}
-	if (transition_instant) {
+	if (transition_instant || !transition_animations_enabled()) {
 		if (target) {
 			switch_screen(target);
 		} else {
@@ -509,63 +421,51 @@ bool gridpage_transition_back(lv_obj_t *current_screen, lv_obj_t *previous_scree
 	if (!origin) {
 		return false;
 	}
-	lv_area_t from = origin->from;
-	int radius = origin->radius;
-	lv_color_t color = origin->color;
 	origin->screen = NULL;
 	origin->from_page = NULL;
-	if (transition_instant) {
+	if (transition_instant || !transition_animations_enabled()) {
 		show_previous(user);
 		return true;
 	}
 
-	lv_display_t *disp = lv_display_get_default();
-	int32_t screen_w = disp ? lv_display_get_horizontal_resolution(disp) : 0;
-	int32_t screen_h = disp ? lv_display_get_vertical_resolution(disp) : 0;
-	if (screen_w <= 0 || screen_h <= 0) {
+	// Keep the page being left above the page being returned to, then fade
+	// the snapshot away. The live previous page shows through the alpha, eased
+	// in so the return starts gently and settles quickly. A snapshot keeps the
+	// source page intact without rebuilding its widgets or touching LVGL's
+	// screens; it is freed as soon as the fade finishes.
+	lv_draw_buf_t *snapshot = lv_snapshot_take(current_screen, LV_COLOR_FORMAT_RGB565);
+	if (!snapshot) {
 		show_previous(user);
 		return true;
 	}
+	show_previous(user);
 
-	transition_back_from = from;
-	transition_back_to = (lv_area_t){0, 0, screen_w - 1, screen_h - 1};
-	transition_back_radius = radius;
-	transition_back_color = color;
-	transition_back_bg = theme()->screen_bg;
-	transition_back_show = show_previous;
-	transition_back_user = user;
-
-	lv_obj_t *overlay = lv_obj_create(lv_layer_top());
+	lv_obj_t *overlay = lv_image_create(lv_layer_top());
 	if (!overlay) {
-		transition_back_show = NULL;
-		transition_back_user = NULL;
-		show_previous(user);
+		lv_draw_buf_destroy(snapshot);
 		return true;
 	}
 	transition_overlay = overlay;
-	lv_obj_remove_style_all(overlay);
+	lv_image_set_src(overlay, snapshot);
 	lv_obj_set_pos(overlay, 0, 0);
-	lv_obj_set_size(overlay, screen_w, screen_h);
-	lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
-	lv_obj_set_style_bg_color(overlay, transition_back_bg, 0);
-	lv_obj_set_style_radius(overlay, 0, 0);
-	lv_obj_set_style_opa(overlay, LV_OPA_TRANSP, 0);
+	lv_obj_set_user_data(overlay, snapshot);
 	lv_obj_set_ignore_layout(overlay, true);
 	lv_obj_set_scrollable(overlay, false);
 	lv_obj_set_clickable(overlay, true);
 	lv_obj_add_event_cb(overlay, transition_swallow_cb, LV_EVENT_PRESSED, NULL);
 	lv_obj_add_event_cb(overlay, transition_swallow_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);
 	lv_obj_move_foreground(overlay);
 
-	lv_anim_t fade_in;
-	lv_anim_init(&fade_in);
-	lv_anim_set_var(&fade_in, overlay);
-	lv_anim_set_exec_cb(&fade_in, transition_fade_exec_cb);
-	lv_anim_set_values(&fade_in, LV_OPA_TRANSP, LV_OPA_COVER);
-	lv_anim_set_duration(&fade_in, TRANSITION_BACK_FADE_IN_MS);
-	lv_anim_set_path_cb(&fade_in, lv_anim_path_ease_out);
-	lv_anim_set_completed_cb(&fade_in, transition_back_fade_in_done_cb);
-	lv_anim_start(&fade_in);
+	lv_anim_t fade;
+	lv_anim_init(&fade);
+	lv_anim_set_var(&fade, overlay);
+	lv_anim_set_exec_cb(&fade, transition_fade_exec_cb);
+	lv_anim_set_values(&fade, LV_OPA_COVER, LV_OPA_TRANSP);
+	lv_anim_set_duration(&fade, TRANSITION_BACK_MS);
+	lv_anim_set_path_cb(&fade, lv_anim_path_ease_in);
+	lv_anim_set_completed_cb(&fade, transition_back_finish_done_cb);
+	lv_anim_start(&fade);
 	return true;
 }
 

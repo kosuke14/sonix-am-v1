@@ -185,6 +185,12 @@ static void tick(void) {
 	lv_timer_handler();
 }
 
+static int confirm_action_calls;
+static void confirm_action(void *user) {
+	(void)user;
+	confirm_action_calls++;
+}
+
 // Dialog frost is a no-op here: these suites substitute the theme engine.
 void theme_glass_dialog(lv_obj_t *obj) { (void)obj; }
 void theme_glass_action_button(lv_obj_t *btn, bool accent) { (void)btn; (void)accent; }
@@ -369,6 +375,62 @@ int main(void) {
 	assert(notice_blinks == 3); // no new blink for the handled release
 	assert(!dot_visible);
 	assert(!confirm_showing());
+
+	// The shared prompt card: grows from half size at the centre while fading
+	// in with an ease-out, then reverses on close and only then runs its action.
+	confirm_action_calls = 0;
+	config_set_bool("ui", "animations", true);
+	confirm_show("prompt_anim_title", "prompt_anim_message", "ok", confirm_action, NULL);
+	assert(confirm_showing());
+	lv_obj_t *prompt_veil = confirm_veil_obj();
+	lv_obj_t *prompt_card = prompt_veil ? lv_obj_get_child(prompt_veil, 0) : NULL;
+	assert(prompt_card);
+	assert(lv_obj_get_style_transform_scale_x(prompt_card, LV_PART_MAIN) == 128);
+	assert(lv_obj_get_style_transform_scale_y(prompt_card, LV_PART_MAIN) == 128);
+	assert(lv_obj_get_style_opa(prompt_card, LV_PART_MAIN) == LV_OPA_TRANSP);
+	lv_tick_inc(60);
+	lv_timer_handler();
+	int32_t prompt_scale = lv_obj_get_style_transform_scale_x(prompt_card, LV_PART_MAIN);
+	lv_opa_t prompt_opa = lv_obj_get_style_opa(prompt_card, LV_PART_MAIN);
+	assert(prompt_scale > 128 && prompt_scale < LV_SCALE_NONE);
+	assert(prompt_opa > LV_OPA_TRANSP && prompt_opa < LV_OPA_COVER);
+	lv_tick_inc(200);
+	lv_timer_handler();
+	assert(lv_obj_get_style_transform_scale_x(prompt_card, LV_PART_MAIN) == LV_SCALE_NONE);
+	assert(lv_obj_get_style_opa(prompt_card, LV_PART_MAIN) == LV_OPA_COVER);
+	lv_obj_t *prompt_ok = find_label(lv_layer_top(), "ok");
+	assert(prompt_ok);
+	lv_obj_send_event(lv_obj_get_parent(prompt_ok), LV_EVENT_CLICKED, NULL);
+	assert(confirm_showing());
+	assert(confirm_action_calls == 0);
+	lv_tick_inc(60);
+	lv_timer_handler();
+	prompt_scale = lv_obj_get_style_transform_scale_x(prompt_card, LV_PART_MAIN);
+	prompt_opa = lv_obj_get_style_opa(prompt_card, LV_PART_MAIN);
+	assert(prompt_scale > 128 && prompt_scale < LV_SCALE_NONE);
+	assert(prompt_opa > LV_OPA_TRANSP && prompt_opa < LV_OPA_COVER);
+	assert(confirm_action_calls == 0);
+	lv_tick_inc(200);
+	lv_timer_handler();
+	assert(!confirm_showing());
+	assert(confirm_action_calls == 1);
+
+	// With UI animations off the prompt is full-size at once and its answer
+	// runs as soon as the card is put away.
+	config_set_bool("ui", "animations", false);
+	confirm_action_calls = 0;
+	confirm_show("prompt_anim_title", "prompt_anim_message", "ok", confirm_action, NULL);
+	assert(confirm_showing());
+	assert(lv_obj_get_style_transform_scale_x(prompt_card, LV_PART_MAIN) == LV_SCALE_NONE);
+	assert(lv_obj_get_style_opa(prompt_card, LV_PART_MAIN) == LV_OPA_COVER);
+	prompt_ok = find_label(lv_layer_top(), "ok");
+	assert(prompt_ok);
+	lv_obj_send_event(lv_obj_get_parent(prompt_ok), LV_EVENT_CLICKED, NULL);
+	assert(!confirm_showing());
+	assert(confirm_action_calls == 0);
+	lv_timer_handler();
+	assert(confirm_action_calls == 1);
+	config_set_bool("ui", "animations", true);
 
 	puts("PASS auto OTA notice: check on connect and at interval, LED/dot/toast/popup, dedupe, battery guard, toggle");
 	return 0;
