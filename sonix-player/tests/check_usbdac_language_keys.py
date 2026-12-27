@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "sonix-player/src/gui/audio/dacpage.c"
 LANG_DIR = ROOT / "sonix-packer/assets/V1/usr/resource/sonix/language"
-MAX_ENTRIES = 2304  # sonix-player/src/system/core/lang.c
+MAX_ENTRIES = 2368  # sonix-player/src/system/core/lang.c
 
 used = set(re.findall(r'"(dac_low_latency(?:_[A-Za-z0-9_]+)?)"', SOURCE.read_text(encoding="utf-8")))
 if not used:

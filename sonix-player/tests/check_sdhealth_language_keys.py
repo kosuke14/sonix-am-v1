@@ -21,7 +21,7 @@ SOURCES = (
     ROOT / "sonix-player/src/gui/settings/systempage.c",
 )
 LANG_DIR = ROOT / "sonix-packer/assets/V1/usr/resource/sonix/language"
-MAX_ENTRIES = 2304  # sonix-player/src/system/core/lang.c
+MAX_ENTRIES = 2368  # sonix-player/src/system/core/lang.c
 
 USED = set()
 for source in SOURCES:

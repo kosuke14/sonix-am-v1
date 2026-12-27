@@ -1319,7 +1319,7 @@ static int amp_cache_max_mb(void) {
 }
 
 bool ampstream_cache_active(void) {
-	return amp_card_ready() && config_get_int("applemusic", "cache_play", 0) != 0;
+	return amp_card_ready() && config_get_int("applemusic", "cache_play", 1) != 0;
 }
 
 static bool amp_cache_dir_path(char *out, size_t out_size) {
@@ -1904,6 +1904,104 @@ static void amp_cache_sweep_once(void) {
 	if (!root || !root[0]) {
 		amp_cache_sweep_dir("/tmp/.local/applemusic-cache");
 	}
+}
+
+static bool amp_cache_protected_path(const char paths[2][512], const char *path) {
+	if (!path) {
+		return false;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (paths[i][0] && strcmp(paths[i], path) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool ampstream_cache_info(ampstream_cache_info_t *out) {
+	if (!out) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	out->cap_bytes = (unsigned long long)amp_cache_max_mb() * 1024ULL * 1024ULL;
+	char dir[800];
+	if (!amp_cache_dir_path(dir, sizeof(dir))) {
+		return false;
+	}
+	out->available = true;
+	struct statvfs vfs;
+	if (statvfs(dir, &vfs) == 0) {
+		unsigned long long unit = vfs.f_frsize ? (unsigned long long)vfs.f_frsize : (unsigned long long)vfs.f_bsize;
+		out->free_bytes = (unsigned long long)vfs.f_bavail * unit;
+		out->total_bytes = (unsigned long long)vfs.f_blocks * unit;
+	}
+	DIR *d = opendir(dir);
+	if (!d) {
+		return true;
+	}
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		const char *name = de->d_name;
+		if (strncmp(name, AMP_CACHE_PREFIX, strlen(AMP_CACHE_PREFIX)) != 0) {
+			continue;
+		}
+		char full[600];
+		if (snprintf(full, sizeof(full), "%s/%s", dir, name) >= (int)sizeof(full)) {
+			continue;
+		}
+		struct stat st;
+		if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+			out->used_bytes += (unsigned long long)st.st_size;
+		}
+	}
+	closedir(d);
+	return true;
+}
+
+void ampstream_cache_clear(void) {
+	char dir[800];
+	if (!amp_cache_dir_path(dir, sizeof(dir))) {
+		return;
+	}
+	char active[2][512];
+	memset(active, 0, sizeof(active));
+	pthread_mutex_lock(&info_lock);
+	for (int i = 0; i < 2; i++) {
+		snprintf(active[i], sizeof(active[i]), "%s", slot_file_path[i]);
+	}
+	pthread_mutex_unlock(&info_lock);
+
+	DIR *d = opendir(dir);
+	if (!d) {
+		return;
+	}
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		const char *name = de->d_name;
+		if (strncmp(name, AMP_CACHE_PREFIX, strlen(AMP_CACHE_PREFIX)) != 0) {
+			continue;
+		}
+		char full[600];
+		if (snprintf(full, sizeof(full), "%s/%s", dir, name) >= (int)sizeof(full)) {
+			continue;
+		}
+		if (amp_cache_protected_path(active, full) || growfile_is_growing(full)) {
+			continue;
+		}
+		char base[600];
+		snprintf(base, sizeof(base), "%.599s", full);
+		size_t len = strlen(base);
+		if (len > 5 && strcmp(base + len - 5, ".done") == 0) {
+			base[len - 5] = '\0';
+		} else if (len > 4 && strcmp(base + len - 4, ".idx") == 0) {
+			base[len - 4] = '\0';
+		}
+		if (amp_cache_protected_path(active, base) || growfile_is_growing(base)) {
+			continue;
+		}
+		unlink(full);
+	}
+	closedir(d);
 }
 
 // ---------------------------------------------------------------------------

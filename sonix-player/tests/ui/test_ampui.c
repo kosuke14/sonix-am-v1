@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "src/gui/board_profile.h"
@@ -38,6 +39,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
+#include "src/system/net/wifi.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/streamturn.h"
@@ -166,6 +168,22 @@ bool gui_post(void (*cb)(void *), void *user) {
 
 static char card_root_buf[512];
 const char *storage_sd_root(void) { return card_root_buf; }
+static bool test_wifi_enabled = true;
+static bool test_wifi_connected = true;
+bool wifi_get_enabled(void) { return test_wifi_enabled; }
+void wifi_get_status(wifi_status_t *out) {
+	if (!out) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	if (test_wifi_enabled && test_wifi_connected) {
+		out->state = WIFI_STATE_CONNECTED;
+		snprintf(out->ssid, sizeof(out->ssid), "%s", "Test Wi-Fi");
+		snprintf(out->ip, sizeof(out->ip), "%s", "192.168.1.20");
+	} else {
+		out->state = WIFI_STATE_OFF;
+	}
+}
 void bootlogo_set(int choice, bool dark) { (void)choice; (void)dark; }
 bool bootpic_present(void) { return false; }
 void topbar_set_hidden(bool hidden) { (void)hidden; }
@@ -206,8 +224,16 @@ int playlist_current_index(void) { return -1; }
 bool playlist_insert_at(const char *path, int slot) { (void)path; (void)slot; return true; }
 bool playlist_path_at(int index, char *out, size_t size) { (void)index; (void)out; (void)size; return false; }
 bool playlist_remove_at(int index) { (void)index; return false; }
+static int test_play_list_calls;
+static int test_play_list_count;
+static int test_play_list_start;
+static char test_play_list_first[768];
 void device_state_play_list(const char *const *list, int count, int start_index) {
-	(void)list; (void)count; (void)start_index;
+	test_play_list_calls++;
+	test_play_list_count = count;
+	test_play_list_start = start_index;
+	snprintf(test_play_list_first, sizeof(test_play_list_first), "%s",
+			 list && count > 0 && start_index >= 0 && start_index < count ? list[start_index] : "");
 }
 static int test_play_ordered_at_calls;
 static char test_play_ordered_at_path[AMP_PATH_MAX];
@@ -298,11 +324,37 @@ void ampstream_prefetch(const char *path) { (void)path; }
 void ampstream_cancel(void) {}
 void ampstream_set_slow_start_cb(void (*cb)(int seconds)) { (void)cb; }
 static bool test_cache_available;
+static bool test_cache_info_available;
+static unsigned long long test_cache_used;
+static unsigned long long test_cache_free;
+static unsigned long long test_cache_total;
+static int test_cache_clears;
 bool ampstream_cache_available(void) { return test_cache_available; }
 bool ampstream_cache_active(void) {
-	return test_cache_available && config_get_int("applemusic", "cache_play", 0) != 0;
+	return test_cache_available && config_get_int("applemusic", "cache_play", 1) != 0;
+}
+bool ampstream_cache_info(ampstream_cache_info_t *out) {
+	if (!out) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	out->available = test_cache_info_available;
+	out->used_bytes = test_cache_used;
+	out->cap_bytes = 1024ULL * 1024ULL * 1024ULL;
+	out->free_bytes = test_cache_free;
+	out->total_bytes = test_cache_total;
+	return true;
+}
+void ampstream_cache_clear(void) {
+	test_cache_clears++;
+	test_cache_used = 0;
 }
 void ampstream_cache_tick(void) {}
+bool playlist_is_playable_file(const char *name) {
+	size_t n = name ? strlen(name) : 0;
+	return n > 4 && strcmp(name + n - 4, ".m4a") == 0;
+}
+bool growfile_is_growing(const char *path) { (void)path; return false; }
 static bool test_resume_available;
 static ampapi_song_t test_resume_song;
 static double test_resume_position;
@@ -1056,14 +1108,19 @@ static void test_signed_out_welcome(void) {
 	lv_obj_send_event(atmos_switch, LV_EVENT_VALUE_CHANGED, NULL);
 	assert(config_get_int("applemusic", "atmos", 0) == 0);
 
-	// Cache-while-playing is present but disabled without a card. With a card
-	// it toggles the persisted [applemusic] cache_play setting.
+	// Cache-while-playing defaults on with a card, and shows its usage/free
+	// capacity with a clear-cache action under the setting.
 	lv_obj_t *cache_label = find_label_with_text(lv_screen_active(), tr("amp_cache_play"));
 	assert(cache_label);
 	lv_obj_t *cache_switch = child_of_type(lv_obj_get_parent(cache_label), &lv_switch_class);
 	assert(cache_switch);
 	assert(lv_obj_has_state(cache_switch, LV_STATE_DISABLED));
 	test_cache_available = true;
+	test_cache_info_available = true;
+	test_cache_used = 128ULL * 1024ULL * 1024ULL;
+	test_cache_free = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+	test_cache_total = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+	test_cache_clears = 0;
 	load_main_again();
 	lv_obj_t *user2 = button_with_icon(amp_screen, &icon_artist);
 	assert(user2);
@@ -1072,13 +1129,32 @@ static void test_signed_out_welcome(void) {
 	assert(cache_label);
 	cache_switch = child_of_type(lv_obj_get_parent(cache_label), &lv_switch_class);
 	assert(cache_switch && !lv_obj_has_state(cache_switch, LV_STATE_DISABLED));
-	lv_obj_add_state(cache_switch, LV_STATE_CHECKED);
+	assert(lv_obj_has_state(cache_switch, LV_STATE_CHECKED));
+	assert(find_label_with_text(lv_screen_active(), tr("amp_cache_usage")));
+	assert(find_label_with_text(lv_screen_active(), tr("amp_cache_free")));
+	assert(find_label_with_text(lv_screen_active(), "128.0 MB / 1.00 GB"));
+	assert(find_label_with_text(lv_screen_active(), "6.00 GB / 8.00 GB"));
+	confirm_up = false;
+	lv_obj_t *clear_cache = button_with_label(lv_screen_active(), tr("amp_clear_cache"));
+	assert(clear_cache);
+	press(clear_cache);
+	assert(confirm_up);
+	assert(strcmp(last_confirm_title, tr("amp_clear_cache")) == 0);
+	assert(last_confirm_ok);
+	last_confirm_ok(last_confirm_user);
+	confirm_up = false;
+	assert(test_cache_clears == 1);
+	assert(test_cache_used == 0);
 	lv_obj_send_event(cache_switch, LV_EVENT_VALUE_CHANGED, NULL);
-	assert(config_get_int("applemusic", "cache_play", 0) == 1);
 	lv_obj_remove_state(cache_switch, LV_STATE_CHECKED);
 	lv_obj_send_event(cache_switch, LV_EVENT_VALUE_CHANGED, NULL);
 	assert(config_get_int("applemusic", "cache_play", 0) == 0);
+	lv_obj_add_state(cache_switch, LV_STATE_CHECKED);
+	lv_obj_send_event(cache_switch, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(config_get_int("applemusic", "cache_play", 0) == 1);
 	test_cache_available = false;
+	test_cache_info_available = false;
+	test_cache_used = 0;
 	lv_timer_handler();
 	assert_inside_panel(lv_screen_active());
 	printf("PASS signed-out welcome -> login, top-right profile -> settings with quality/Atmos/cache\n");
@@ -1761,6 +1837,66 @@ static void test_album_add_is_one_request(void) {
 	printf("PASS adding a whole album issues one album add and updates the heart\n");
 }
 
+static void test_offline_downloaded_only(void) {
+	char music[600], apple_dir[700], artist_dir[750], album_dir[800], track[900], tags[920];
+	snprintf(music, sizeof(music), "%s/Music", card_root_buf);
+	snprintf(apple_dir, sizeof(apple_dir), "%s/Apple Music", music);
+	snprintf(artist_dir, sizeof(artist_dir), "%s/Offline Artist", apple_dir);
+	snprintf(album_dir, sizeof(album_dir), "%s/Offline Album", artist_dir);
+	assert(mkdir(music, 0755) == 0);
+	assert(mkdir(apple_dir, 0755) == 0);
+	assert(mkdir(artist_dir, 0755) == 0);
+	assert(mkdir(album_dir, 0755) == 0);
+	snprintf(track, sizeof(track), "%s/Offline Song.m4a", album_dir);
+	snprintf(tags, sizeof(tags), "%s.tags", track);
+	FILE *f = fopen(track, "wb");
+	assert(f);
+	assert(fputs("offline m4a", f) >= 0);
+	assert(fclose(f) == 0);
+	f = fopen(tags, "w");
+	assert(f);
+	fprintf(f, "title=Offline Song\nartist=Offline Artist\nalbum=Offline Album\nid=555\nplay_id=555\n");
+	assert(fclose(f) == 0);
+
+	test_wifi_enabled = false;
+	test_wifi_connected = false;
+	test_signed_in = true;
+	test_resume_available = false;
+	test_ampkeep_downloaded_on = false;
+	test_lib_recent_count = 0;
+	confirm_up = false;
+	int busy_before = busy_toasts;
+	int play_before = test_play_list_calls;
+	load_main_again();
+	assert(wait_for_text("Offline Song"));
+	assert(find_label_with_text(lv_screen_active(), tr("downloaded")));
+	assert(!find_label_with_text(lv_screen_active(), "Test Shelf"));
+	assert(busy_toasts == busy_before); // no network "loading" overlay
+	lv_obj_t *row = button_with_label(lv_screen_active(), "Offline Song");
+	assert(row);
+	press_short(row);
+	assert(test_play_list_calls == play_before + 1);
+	assert(test_play_list_count == 1 && test_play_list_start == 0);
+	assert(strstr(test_play_list_first, "Offline Song.m4a") != NULL);
+
+	// Switching tabs while offline never starts a network job.
+	lv_obj_t *lib_tab = button_with_label(lv_screen_active(), tr("amp_tab_library"));
+	assert(lib_tab);
+	press(lib_tab);
+	assert(find_label_with_text(lv_screen_active(), "Offline Song"));
+	assert(!find_label_with_text(lv_screen_active(), "Library Song"));
+	assert(busy_toasts == busy_before);
+
+	test_wifi_enabled = true;
+	test_wifi_connected = true;
+	load_main_again();
+	lv_obj_t *home_tab = button_with_label(lv_screen_active(), tr("amp_tab_home"));
+	assert(home_tab);
+	press(home_tab);
+	assert(wait_for_text("Test Shelf"));
+	printf("PASS Wi-Fi off shows only downloaded Apple Music tracks without loading\n");
+}
+
 static void test_stream_stopped_notice(void) {
 	test_signed_in = true;
 	test_audio_status = AUDIO_STATUS_STOPPED;
@@ -1878,6 +2014,7 @@ int main(int argc, char **argv) {
 	test_local_download_mark_and_actions();
 	test_add_to_library_notifies_heart();
 	test_album_add_is_one_request();
+	test_offline_downloaded_only();
 	test_stream_stopped_notice();
 
 	printf("ampui tests passed\n");

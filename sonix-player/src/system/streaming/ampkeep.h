@@ -23,6 +23,9 @@
 // behaves like anything else on the card: no network, no account, playable
 // in the file browser at once.
 
+// The folder under the card's Music root where finished downloads are kept.
+#define AMPKEEP_FOLDER "Music/Apple Music"
+
 // Downloads one track, on a worker thread. False when another keep is
 // already running or the arguments are broken. `notify_result` posts a
 // result toast; bulk callers suppress it and report once.

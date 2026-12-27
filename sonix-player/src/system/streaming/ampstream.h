@@ -147,6 +147,19 @@ void ampstream_file_note_wait(ampstream_file_t *file, double have_secs, double w
 // old temporary-file-only behaviour.
 bool ampstream_cache_available(void);
 bool ampstream_cache_active(void);
+// Card cache usage for the settings page: bytes currently kept, the configured
+// ceiling, and the card's free/total space for the free-space bar.
+typedef struct {
+	bool available;
+	unsigned long long used_bytes;
+	unsigned long long cap_bytes;
+	unsigned long long free_bytes;
+	unsigned long long total_bytes;
+} ampstream_cache_info_t;
+bool ampstream_cache_info(ampstream_cache_info_t *out);
+// Removes cached stream entries from the card. Tracks currently playing from
+// the cache and files being written are left alone.
+void ampstream_cache_clear(void);
 // Called from the GUI poll while an Apple Music track is queued: keeps up to
 // two upcoming entries warming in the persistent cache when the setting is on.
 void ampstream_cache_tick(void);

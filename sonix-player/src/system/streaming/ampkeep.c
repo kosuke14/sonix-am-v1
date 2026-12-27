@@ -198,7 +198,7 @@ static bool destination_path(const ampapi_song_t *song, char *out, size_t size) 
 						name_album, sizeof(name_album));
 	podcastdl_safe_name(song->title[0] ? song->title : "Track", "Track", name_title,
 						sizeof(name_title));
-	snprintf(out, size, "%s/Music/Apple Music/%s/%s/%s.m4a", sd, name_artist, name_album,
+	snprintf(out, size, "%s/%s/%s/%s/%s.m4a", sd, AMPKEEP_FOLDER, name_artist, name_album,
 			 name_title);
 	return out[0] != '\0';
 }
@@ -888,6 +888,13 @@ static bool write_sidecars(const ampapi_song_t *song, const char *path, char *er
 	fprintf(f, "title=%s\n", song->title);
 	fprintf(f, "artist=%s\n", song->artist);
 	fprintf(f, "album=%s\n", song->album);
+	if (song->id[0]) {
+		fprintf(f, "id=%s\n", song->id);
+	}
+	const char *play_id = song->play_id[0] ? song->play_id : song->id;
+	if (play_id[0]) {
+		fprintf(f, "play_id=%s\n", play_id);
+	}
 	fclose(f);
 
 	if (song->artwork[0]) {

@@ -24,7 +24,7 @@
 // Italiano.ini carries a few dozen extra legacy keys, and each new settings
 // page adds its own. Leave room for both: table_add() silently drops entries
 // past this limit, which would show bare tags for the last rows of a file.
-#define MAX_ENTRIES 2304
+#define MAX_ENTRIES 2368
 #define BUCKETS 1024
 
 typedef struct {

@@ -30,8 +30,11 @@
 #include "src/system/streaming/ampstream.h"
 #include "src/system/streaming/anisette.h"
 #include "src/system/streaming/streamturn.h"
+#include "src/system/decode/growfile.h"
 #include "src/system/net/http.h"
+#include "src/system/net/wifi.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <pthread.h>
@@ -54,6 +57,9 @@ static lv_obj_t *quality_card, *note_quality, *note_2fa, *note_settings;
 static lv_obj_t *quality_pill[4], *quality_pills_parent;
 static lv_obj_t *atmos_card, *atmos_switch, *note_atmos;
 static lv_obj_t *cache_card, *cache_switch, *note_cache;
+static lv_obj_t *cache_stats_card, *cache_clear_row;
+static lv_obj_t *cache_usage_value, *cache_free_value;
+static lv_obj_t *cache_usage_bar, *cache_free_bar;
 static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
 static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
@@ -64,6 +70,30 @@ static char pending_user[128], pending_pass[128]; // wiped once the outcome is i
 static bool resume_prompt_checked;
 static bool resume_pending;
 static void maybe_resume_prompt(void);
+
+// Offline Apple Music: with no Wi-Fi the page never waits on a network tab.
+// It scans the card's Apple Music downloads folder and offers those local
+// tracks instead, which play through the ordinary local-file queue.
+typedef struct {
+	ampapi_song_t song;
+	char path[768];
+} amp_offline_entry_t;
+static amp_offline_entry_t *offline_entries;
+static int offline_count;
+static int offline_capacity;
+static bool offline_loaded;
+static bool amp_network_seen;
+
+static bool amp_wifi_online(void) {
+	if (!wifi_get_enabled()) {
+		return false;
+	}
+	wifi_status_t status;
+	wifi_get_status(&status);
+	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
+}
+
+static void offline_downloads_clear(void);
 
 // One page of search results, which is what the low-end screen needs.
 #define AMP_PAGE 30
@@ -824,6 +854,10 @@ if (job.kind == JOB_SEARCH) {
 }
 
 static bool submit(job_t *job) {
+	if (!amp_wifi_online() && job->kind != JOB_LOGOUT) {
+		toast_error("enable_wi_fi_first");
+		return false;
+	}
 	if (!worker_started) {
 		pthread_t worker;
 		pthread_attr_t attr;
@@ -1027,6 +1061,144 @@ static void draft_load(void) {
 	}
 }
 
+static void format_cache_bytes(unsigned long long bytes, char *out, size_t size) {
+	if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+		snprintf(out, size, "%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+	} else if (bytes >= 1024ULL * 1024ULL) {
+		snprintf(out, size, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+	} else if (bytes >= 1024ULL) {
+		snprintf(out, size, "%llu KB", bytes / 1024ULL);
+	} else {
+		snprintf(out, size, "%llu B", bytes);
+	}
+}
+
+static lv_obj_t *cache_stat_line(lv_obj_t *parent, const char *key, lv_obj_t **value_out) {
+	bool compact = bp_is_tempotec_v1();
+	lv_obj_t *row = lv_obj_create(parent);
+	lv_obj_remove_style_all(row);
+	lv_obj_set_width(row, lv_pct(100));
+	lv_obj_set_height(row, LV_SIZE_CONTENT);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(row, 6, 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_clickable(row, false);
+	lv_obj_t *name = lv_label_create(row);
+	lv_label_set_text(name, tr(key));
+	lv_obj_add_style(name, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(name, compact ? &font_ui_14 : &font_ui_18, 0);
+	lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+	lv_obj_set_flex_grow(name, 1);
+	lv_obj_set_width(name, 0);
+	lv_obj_t *value = lv_label_create(row);
+	lv_label_set_text(value, "");
+	lv_obj_add_style(value, &theme_style_text, 0);
+	lv_obj_set_style_text_font(value, compact ? &font_ui_14 : &font_ui_18, 0);
+	lv_obj_set_width(value, LV_SIZE_CONTENT);
+	if (value_out) {
+		*value_out = value;
+	}
+	return row;
+}
+
+static lv_obj_t *cache_stat_bar(lv_obj_t *parent, lv_color_t color) {
+	lv_obj_t *bar = lv_bar_create(parent);
+	lv_obj_set_width(bar, lv_pct(100));
+	lv_obj_set_height(bar, bp_is_tempotec_v1() ? 6 : 8);
+	lv_bar_set_range(bar, 0, 1000);
+	lv_bar_set_value(bar, 0, LV_ANIM_OFF);
+	lv_obj_set_style_bg_color(bar, theme()->surface_pressed, 0);
+	lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+	lv_obj_set_style_radius(bar, 4, 0);
+	lv_obj_set_style_border_width(bar, 0, 0);
+	lv_obj_set_style_pad_all(bar, 0, 0);
+	lv_obj_set_style_bg_color(bar, color, LV_PART_INDICATOR);
+	lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+	lv_obj_set_style_radius(bar, 4, LV_PART_INDICATOR);
+	lv_obj_set_clickable(bar, false);
+	lv_obj_set_scrollable(bar, false);
+	return bar;
+}
+
+static lv_obj_t *cache_stats_build(lv_obj_t *parent) {
+	bool compact = bp_is_tempotec_v1();
+	lv_obj_t *card = lv_obj_create(parent);
+	lv_obj_add_style(card, &theme_style_card, 0);
+	lv_obj_set_width(card, lv_pct(100));
+	lv_obj_set_height(card, LV_SIZE_CONTENT);
+	lv_obj_set_style_radius(card, compact ? bp_tile_radius() : 12, 0);
+	lv_obj_set_style_border_width(card, 0, 0);
+	lv_obj_set_style_shadow_width(card, 0, 0);
+	lv_obj_set_style_pad_hor(card, compact ? 8 : 20, 0);
+	lv_obj_set_style_pad_ver(card, compact ? 7 : 14, 0);
+	lv_obj_set_style_pad_row(card, compact ? 5 : 10, 0);
+	lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+	lv_obj_set_scrollable(card, false);
+	lv_obj_set_event_bubble(card, true);
+	cache_stat_line(card, "amp_cache_usage", &cache_usage_value);
+	cache_usage_bar = cache_stat_bar(card, theme()->accent);
+	cache_stat_line(card, "amp_cache_free", &cache_free_value);
+	cache_free_bar = cache_stat_bar(card, theme_semantic_color(THEME_SEMANTIC_GREEN));
+	return card;
+}
+
+static void cache_stats_refresh(void) {
+	if (!cache_stats_card) {
+		return;
+	}
+	ampstream_cache_info_t info;
+	memset(&info, 0, sizeof(info));
+	(void)ampstream_cache_info(&info);
+	char used[32], cap[32], free_s[32], total[32];
+	format_cache_bytes(info.used_bytes, used, sizeof(used));
+	format_cache_bytes(info.cap_bytes, cap, sizeof(cap));
+	format_cache_bytes(info.free_bytes, free_s, sizeof(free_s));
+	format_cache_bytes(info.total_bytes, total, sizeof(total));
+	char usage[96], free_line[96];
+	snprintf(usage, sizeof(usage), "%s / %s", used, cap);
+	snprintf(free_line, sizeof(free_line), "%s / %s", free_s, total);
+	if (cache_usage_value) {
+		lv_label_set_text(cache_usage_value, usage);
+	}
+	if (cache_free_value) {
+		lv_label_set_text(cache_free_value, free_line);
+	}
+	int usage_pm = info.cap_bytes > 0 ? (int)((info.used_bytes * 1000ULL) / info.cap_bytes) : 0;
+	if (usage_pm > 1000) {
+		usage_pm = 1000;
+	}
+	int free_pm = info.total_bytes > 0 ? (int)((info.free_bytes * 1000ULL) / info.total_bytes) : 0;
+	if (free_pm > 1000) {
+		free_pm = 1000;
+	}
+	if (cache_usage_bar) {
+		lv_bar_set_value(cache_usage_bar, usage_pm, LV_ANIM_OFF);
+	}
+	if (cache_free_bar) {
+		lv_bar_set_value(cache_free_bar, free_pm, LV_ANIM_OFF);
+	}
+	if (cache_clear_row) {
+		lv_obj_set_state(cache_clear_row, LV_STATE_DISABLED, !info.available);
+	}
+}
+
+static void cache_clear_confirmed(void *user) {
+	(void)user;
+	ampstream_cache_clear();
+	cache_stats_refresh();
+	toast_success("amp_cache_cleared");
+}
+
+static void cache_clear_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	confirm_show("amp_clear_cache", tr("amp_clear_cache_note"), "delete", cache_clear_confirmed, NULL);
+}
+
 // The page shows only what the state can use: signed out, the sign-in row;
 // signed in, the account and sign-out rows. The sound-quality and Atmos
 // settings stay visible in both states. The rows are all built once and the
@@ -1035,7 +1207,8 @@ static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
 	lv_obj_t *const always[] = {quality_card, test_row, note_settings, note_quality, atmos_card,
-								note_atmos, cache_card, note_cache};
+								note_atmos, cache_card, note_cache, cache_stats_card,
+								cache_clear_row};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
 		if (login_only[i]) {
@@ -1079,12 +1252,13 @@ static void settings_refresh(void) {
 	if (cache_switch) {
 		bool available = ampstream_cache_available();
 		lv_obj_set_state(cache_switch, LV_STATE_DISABLED, !available);
-		if (available && config_get_int("applemusic", "cache_play", 0) != 0) {
+		if (available && config_get_int("applemusic", "cache_play", 1) != 0) {
 			lv_obj_add_state(cache_switch, LV_STATE_CHECKED);
 		} else {
 			lv_obj_remove_state(cache_switch, LV_STATE_CHECKED);
 		}
 	}
+	cache_stats_refresh();
 	if (remember_switch) {
 		if (remember_checked) {
 			lv_obj_add_state(remember_switch, LV_STATE_CHECKED);
@@ -1798,7 +1972,7 @@ static void drill_save_parent(void) {
 // than the catalog's.
 static void drill_open(job_kind_t kind, list_view_t next, bool library, const char *id,
 					   const char *title) {
-	if (busy) {
+	if (busy || !amp_wifi_online()) {
 		return;
 	}
 	parent_scroll_y = lv_obj_get_scroll_y(list_container);
@@ -1816,7 +1990,7 @@ static void drill_open(job_kind_t kind, list_view_t next, bool library, const ch
 }
 
 static void run_search(const char *term) {
-	if (!term || !term[0]) {
+	if (!term || !term[0] || !amp_wifi_online()) {
 		return;
 	}
 	// Callers pass `search_term` itself (the category pills and the recent
@@ -1844,7 +2018,7 @@ static void run_search(const char *term) {
 bool amppage_open_album(const char *album_id, const char *title) {
 	// The album answers with or without an account: MusicKit when signed
 	// in, the token-free iTunes lookup when not.
-	if (!album_id || !album_id[0] || busy) {
+	if (!album_id || !album_id[0] || busy || !amp_wifi_online()) {
 		return false;
 	}
 	// Closing the player sheet comes back to the album list, the way the
@@ -1868,7 +2042,7 @@ bool amppage_open_album(const char *album_id, const char *title) {
 }
 
 static void open_search_edit(int kind_idx) {
-	if (busy || switcher_back_drag_active()) {
+	if (busy || switcher_back_drag_active() || !amp_wifi_online()) {
 		return;
 	}
 	if (kind_idx < 0 || kind_idx > 3) {
@@ -1906,6 +2080,9 @@ static void search_kind_open_cb(lv_event_t *e) {
 static void open_library_view(list_view_t view) {
 	if (busy || switcher_back_drag_active()) {
 		return;
+	}
+	if (!amp_wifi_online()) {
+		return; // the offline Library is the downloaded-tracks page on Home
 	}
 	// The library endpoints are the media token's alone: without a session
 	// there is nothing to list. The card, not the last job's snapshot -- a
@@ -2737,6 +2914,11 @@ static void lib_recent_fetch(void) {
 	if (!ampnative_signed_in() || lib_recent_loading) {
 		return;
 	}
+	if (!amp_wifi_online()) {
+		lib_recent_loading = false;
+		lib_recent_error[0] = '\0';
+		return;
+	}
 	lib_recent_loading = true;
 	lib_recent_generation++;
 	lib_recent_result_t *r = calloc(1, sizeof(*r));
@@ -2764,7 +2946,7 @@ static void lib_recent_fetch(void) {
 }
 
 static void lib_recent_maybe_refresh(void) {
-	if (!ampnative_signed_in() || lib_recent_loading) {
+	if (!ampnative_signed_in() || lib_recent_loading || !amp_wifi_online()) {
 		return;
 	}
 	time_t now = time(NULL);
@@ -2787,7 +2969,7 @@ static void lib_recent_clear(void) {
 }
 
 bool amppage_open_artist(const char *name) {
-	if (!name || !name[0] || busy) {
+	if (!name || !name[0] || busy || !amp_wifi_online()) {
 		return false;
 	}
 	if (!ampnative_signed_in()) {
@@ -2929,7 +3111,7 @@ bool amppage_fetch_credits(const ampapi_song_t *song) {
 	if (!song || (!song->play_id[0] && !song->id[0])) {
 		return false;
 	}
-	if (busy) {
+	if (busy || !amp_wifi_online()) {
 		return false;
 	}
 	if (!ampnative_signed_in()) {
@@ -3835,7 +4017,8 @@ static void add_load_more_row(void) {
 
 static void load_more_cb(lv_event_t *e) {
 	(void)e;
-	if (busy || switcher_back_drag_active() || shown_count <= 0 || shown_count >= AMP_PAGE_MAX) {
+	if (busy || switcher_back_drag_active() || shown_count <= 0 || shown_count >= AMP_PAGE_MAX ||
+		!amp_wifi_online()) {
 		return;
 	}
 	job_t job = {.kind = list_source_kind, .view = view_kind, .library = list_source_library,
@@ -4044,7 +4227,12 @@ static void update_main_title(void) {
 	if (!app_title_label) {
 		return;
 	}
-	const char *key = session_signed_in ? TAB_TITLE_KEYS[active_tab] : "applemusic";
+	bool offline = session_signed_in && !amp_wifi_online();
+	const char *key = "applemusic";
+	if (session_signed_in) {
+		key = offline ? "downloaded" : TAB_TITLE_KEYS[active_tab];
+	}
+	lv_obj_set_style_text_font(app_title_label, offline ? &font_ui_18 : &font_ui_26, 0);
 	lv_label_set_text(app_title_label, tr(key));
 }
 
@@ -4068,6 +4256,7 @@ static void clear_tab_caches(void) {
 		tab_errors[i][0] = '\0';
 	}
 	lib_recent_clear();
+	offline_downloads_clear();
 }
 
 static void *shelf_pack(amp_tab_t tab, int shelf, int item) {
@@ -4084,6 +4273,9 @@ static void select_tab(amp_tab_t tab) {
 	update_main_title();
 	paint_tabs();
 	main_rebuild();
+	if (!amp_wifi_online()) {
+		return;
+	}
 	if (tab <= AMP_TAB_RADIO) {
 		maybe_refresh_tab(tab);
 	} else if (tab == AMP_TAB_LIBRARY) {
@@ -4104,7 +4296,7 @@ static void tab_cb(lv_event_t *e) {
 }
 
 static void maybe_refresh_tab(amp_tab_t tab) {
-	if (tab > AMP_TAB_RADIO || !session_signed_in) {
+	if (tab > AMP_TAB_RADIO || !session_signed_in || !amp_wifi_online()) {
 		return;
 	}
 	time_t now = time(NULL);
@@ -4130,6 +4322,10 @@ static void tab_retry_cb(lv_event_t *e) {
 	}
 	tab_loaded_at[tab] = 0;
 	tab_errors[tab][0] = '\0';
+	if (!amp_wifi_online()) {
+		main_rebuild();
+		return;
+	}
 	if (busy) {
 		invalidate_job();
 	}
@@ -4729,6 +4925,238 @@ static void build_search_tab(void) {
 	}
 }
 
+static void offline_downloads_clear(void) {
+	free(offline_entries);
+	offline_entries = NULL;
+	offline_count = 0;
+	offline_capacity = 0;
+	offline_loaded = false;
+}
+
+static void offline_read_tags(const char *path, ampapi_song_t *song) {
+	char sidecar[800];
+	if (snprintf(sidecar, sizeof(sidecar), "%.700s.tags", path) >= (int)sizeof(sidecar)) {
+		return;
+	}
+	FILE *f = fopen(sidecar, "r");
+	if (!f) {
+		return;
+	}
+	char line[512];
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = '\0';
+		char *eq = strchr(line, '=');
+		if (!eq) {
+			continue;
+		}
+		*eq = '\0';
+		const char *key = line;
+		const char *value = eq + 1;
+		if (!value[0]) {
+			continue;
+		}
+		if (strcmp(key, "title") == 0) {
+			snprintf(song->title, sizeof(song->title), "%s", value);
+		} else if (strcmp(key, "artist") == 0) {
+			snprintf(song->artist, sizeof(song->artist), "%s", value);
+		} else if (strcmp(key, "album") == 0) {
+			snprintf(song->album, sizeof(song->album), "%s", value);
+		} else if (strcmp(key, "id") == 0) {
+			snprintf(song->id, sizeof(song->id), "%s", value);
+		} else if (strcmp(key, "play_id") == 0) {
+			snprintf(song->play_id, sizeof(song->play_id), "%s", value);
+		}
+	}
+	fclose(f);
+}
+
+static void offline_scan_dir(const char *root, int depth) {
+	if (depth > 8 || offline_count >= AMP_PAGE_MAX) {
+		return;
+	}
+	DIR *dir = opendir(root);
+	if (!dir) {
+		return;
+	}
+	struct dirent *de;
+	while (offline_count < AMP_PAGE_MAX && (de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		char path[768];
+		if (snprintf(path, sizeof(path), "%s/%s", root, de->d_name) >= (int)sizeof(path)) {
+			continue;
+		}
+		struct stat st;
+		if (lstat(path, &st) != 0) {
+			continue;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			offline_scan_dir(path, depth + 1);
+			continue;
+		}
+		if (!S_ISREG(st.st_mode) || !playlist_is_playable_file(de->d_name) ||
+			growfile_is_growing(path)) {
+			continue;
+		}
+		if (offline_count == offline_capacity) {
+			int next = offline_capacity ? offline_capacity * 2 : 8;
+			if (next > AMP_PAGE_MAX) {
+				next = AMP_PAGE_MAX;
+			}
+			amp_offline_entry_t *grown = realloc(offline_entries, (size_t)next * sizeof(*grown));
+			if (!grown) {
+				break;
+			}
+			offline_entries = grown;
+			offline_capacity = next;
+		}
+		amp_offline_entry_t *entry = &offline_entries[offline_count];
+		memset(entry, 0, sizeof(*entry));
+		snprintf(entry->path, sizeof(entry->path), "%s", path);
+		offline_read_tags(path, &entry->song);
+		if (!entry->song.title[0]) {
+			const char *base = strrchr(path, '/');
+			base = base ? base + 1 : path;
+			snprintf(entry->song.title, sizeof(entry->song.title), "%.255s", base);
+			char *dot = strrchr(entry->song.title, '.');
+			if (dot) {
+				*dot = '\0';
+			}
+		}
+		offline_count++;
+	}
+	closedir(dir);
+}
+
+static int offline_entry_cmp(const void *a, const void *b) {
+	const amp_offline_entry_t *ea = a;
+	const amp_offline_entry_t *eb = b;
+	int cmp = strcasecmp(ea->song.title, eb->song.title);
+	if (cmp != 0) {
+		return cmp;
+	}
+	cmp = strcasecmp(ea->song.artist, eb->song.artist);
+	if (cmp != 0) {
+		return cmp;
+	}
+	return strcasecmp(ea->path, eb->path);
+}
+
+static void offline_downloads_ensure(void) {
+	if (offline_loaded) {
+		return;
+	}
+	offline_downloads_clear();
+	const char *sd = storage_sd_root();
+	if (sd && sd[0]) {
+		char folder[600];
+		if (snprintf(folder, sizeof(folder), "%s/%s", sd, AMPKEEP_FOLDER) < (int)sizeof(folder)) {
+			offline_scan_dir(folder, 0);
+		}
+	}
+	if (offline_count > 1) {
+		qsort(offline_entries, (size_t)offline_count, sizeof(*offline_entries), offline_entry_cmp);
+	}
+	offline_loaded = true;
+}
+
+static void offline_play_from(int start) {
+	if (!offline_entries || start < 0 || start >= offline_count) {
+		return;
+	}
+	const char **paths = calloc((size_t)offline_count, sizeof(*paths));
+	if (!paths) {
+		toast_error("amp_out_of_memory");
+		return;
+	}
+	for (int i = 0; i < offline_count; i++) {
+		paths[i] = offline_entries[i].path;
+	}
+	station_playback_begin(false);
+	streamturn_abandon_all();
+	device_state_play_list(paths, offline_count, start);
+	player_open_when_ready(offline_entries[start].path);
+	free(paths);
+}
+
+static void offline_row_cb(lv_event_t *e) {
+	if (busy || switcher_back_drag_active() || player_sheet_drag_active()) {
+		return;
+	}
+	int index = (int)(intptr_t)lv_event_get_user_data(e);
+	offline_play_from(index);
+}
+
+static void offline_download_row(const amp_offline_entry_t *entry, int index) {
+	bool compact = bp_is_tempotec_v1();
+	bool flat = compact && theme_uses_function_glyphs();
+	lv_obj_t *row = lv_btn_create(main_content);
+	lv_obj_set_width(row, lv_pct(100));
+	lv_obj_set_height(row, LV_SIZE_CONTENT);
+	lv_obj_set_style_min_height(row, compact ? 54 : 72, 0);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	if (flat) {
+		lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_border_width(row, 0, 0);
+		lv_obj_set_style_radius(row, 8, 0);
+	}
+	lv_obj_set_style_pad_left(row, compact ? 8 : 14, 0);
+	lv_obj_set_style_pad_right(row, compact ? 8 : 12, 0);
+	lv_obj_set_style_pad_ver(row, compact ? 5 : 8, 0);
+	lv_obj_set_style_pad_column(row, compact ? 8 : 12, 0);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_add_event_cb(row, offline_row_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)index);
+
+	lv_obj_t *ic = lv_image_create(row);
+	icon_box(ic, &icon_download, compact ? 21 : 26);
+	lv_obj_set_style_image_recolor(ic, theme()->accent, 0);
+	lv_obj_set_style_image_recolor_opa(ic, LV_OPA_COVER, 0);
+	lv_obj_set_clickable(ic, false);
+	lv_obj_set_event_bubble(ic, true);
+
+	lv_obj_t *col = lv_obj_create(row);
+	lv_obj_remove_style_all(col);
+	lv_obj_set_flex_grow(col, 1);
+	lv_obj_set_width(col, 0);
+	lv_obj_set_height(col, LV_SIZE_CONTENT);
+	lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_style_pad_row(col, 1, 0);
+	lv_obj_set_clickable(col, false);
+	lv_obj_t *title = lv_label_create(col);
+	lv_label_set_text(title, entry->song.title);
+	lv_obj_set_width(title, lv_pct(100));
+	lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+	lv_obj_set_style_text_font(title, compact ? &font_ui_18 : &font_ui_24, 0);
+	lv_obj_add_style(title, &theme_style_text, 0);
+	const char *sub = entry->song.artist[0] ? entry->song.artist : entry->song.album;
+	if (sub[0]) {
+		lv_obj_t *detail = lv_label_create(col);
+		lv_label_set_text(detail, sub);
+		lv_obj_set_width(detail, lv_pct(100));
+		lv_label_set_long_mode(detail, LV_LABEL_LONG_DOT);
+		lv_obj_set_style_text_font(detail, compact ? &font_ui_16 : &font_ui_18, 0);
+		lv_obj_add_style(detail, &theme_style_text_dim, 0);
+	}
+}
+
+static void build_offline_tab(void) {
+	offline_downloads_ensure();
+	if (offline_count <= 0) {
+		shelf_note_label(tr("amp_no_results"), true);
+		return;
+	}
+	for (int i = 0; i < offline_count; i++) {
+		offline_download_row(&offline_entries[i], i);
+	}
+	art_count = 0;
+	lv_obj_update_layout(main_content);
+}
+
 static void main_rebuild(void) {
 	if (!main_content) {
 		return;
@@ -4737,6 +5165,10 @@ static void main_rebuild(void) {
 	art_view_obj = main_content;
 	lv_obj_clean(main_content);
 	lv_obj_scroll_to_y(main_content, 0, LV_ANIM_OFF);
+	if (session_signed_in && !amp_wifi_online()) {
+		build_offline_tab();
+		return;
+	}
 	switch (active_tab) {
 		case AMP_TAB_HOME:
 		case AMP_TAB_NEW:
@@ -4759,6 +5191,16 @@ static void amp_screen_loaded_cb(lv_event_t *e) {
 	session_signed_in = ampnative_signed_in();
 	snprintf(session_apple_id, sizeof(session_apple_id), "%s",
 			 config_get("applemusic", "last_apple_id", ""));
+	bool online = amp_wifi_online();
+	amp_network_seen = online;
+	if (!online) {
+		offline_loaded = false;
+		if (busy) {
+			invalidate_job();
+		}
+	} else {
+		offline_downloads_clear();
+	}
 	update_main_ui();
 	if (session_signed_in) {
 		select_tab(active_tab);
@@ -4928,6 +5370,7 @@ static void build_main_ui(gui_config_t *cfg) {
 
 void amppage_init(gui_config_t *cfg) {
 	config = cfg;
+	amp_network_seen = amp_wifi_online();
 	// The old quality list carried Dolby Atmos as a fifth pill (quality=4).
 	// Move that saved choice onto the separate toggle and let Lossless be
 	// its fallback when a track has no Atmos rendition.
@@ -4988,6 +5431,9 @@ void amppage_init(gui_config_t *cfg) {
 	// the feature off without forgetting the preference.
 	cache_card = settingsrow_toggle(container, "amp_cache_play", &cache_switch, cache_cb);
 	note_cache = add_note(container, "amp_cache_play_note");
+	cache_stats_card = cache_stats_build(container);
+	cache_clear_row = settingsrow_action(container, "amp_clear_cache", cache_clear_cb, NULL);
+	settingsrow_add_icon(cache_clear_row, &icon_trash, THEME_SEMANTIC_AMBER);
 
 	signout_row = settingsrow_action(container, "amp_sign_out", logout_cb, NULL);
 	settingsrow_add_icon(signout_row, &icon_close, THEME_SEMANTIC_RED);
@@ -5271,8 +5717,39 @@ static void update_download_rings(void) {
 	}
 }
 
+static void amp_network_watch(void) {
+	bool online = amp_wifi_online();
+	if (online == amp_network_seen) {
+		return;
+	}
+	amp_network_seen = online;
+	if (!session_signed_in) {
+		return;
+	}
+	if (!online) {
+		offline_loaded = false;
+		if (busy && (job_owner == amp_screen || job_owner == list_screen)) {
+			invalidate_job();
+		}
+		if (lv_screen_active() == list_screen) {
+			switch_screen_return_to(amp_screen);
+		}
+		if (lv_screen_active() == amp_screen) {
+			update_main_title();
+			main_rebuild();
+		}
+	} else {
+		offline_downloads_clear();
+		if (lv_screen_active() == amp_screen) {
+			update_main_title();
+			select_tab(active_tab);
+		}
+	}
+}
+
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
+	amp_network_watch();
 	pthread_mutex_lock(&job_lock);
 	result_t *result = mail;
 	mail = NULL;
