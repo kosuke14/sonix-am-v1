@@ -185,6 +185,9 @@ typedef struct {
 	int protect_count;
 	bool cache_persist;  // writing straight into the SD cache entry
 	bool cache_eligible; // still a complete-track download (no seek jump)
+	char cache_claim_path[512]; // cache entry this source owns while writing
+	bool cache_claimed;
+	growfile_owner_t grow_owner; // ownership token for this writer's growfile slot
 	FILE *out;
 	long file_pos;
 	long flushed_pos;
@@ -1431,6 +1434,8 @@ static bool amp_cache_read_header(const char *amp_path, ampstream_info_t *out) {
 	return amp_file_parse_header(header, out);
 }
 
+static bool amp_cache_marker_size(const char *done_path, long long *out);
+
 static bool amp_cache_complete(const char *amp_path, ampstream_info_t *info_out) {
 	if (!amp_cache_is_path(amp_path)) {
 		return false;
@@ -1441,7 +1446,12 @@ static bool amp_cache_complete(const char *amp_path, ampstream_info_t *info_out)
 	if (stat(amp_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= AMP_FILE_HEADER_SIZE) {
 		return false;
 	}
+	long long amp_size = (long long)st.st_size;
 	if (stat(done, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+		return false;
+	}
+	long long marked_size = 0;
+	if (!amp_cache_marker_size(done, &marked_size) || marked_size != amp_size) {
 		return false;
 	}
 	if (info_out) {
@@ -1464,6 +1474,129 @@ static void amp_cache_remove_markers(const char *amp_path) {
 	unlink(path);
 	amp_cache_sidecar(amp_path, ".idx", path, sizeof(path));
 	unlink(path);
+}
+
+// A .done marker records the exact final byte size. A marker left behind by
+// a truncated or rewritten file therefore cannot turn a partial track into a
+// complete cache entry. Old-format markers are rejected and re-downloaded.
+static bool amp_cache_marker_size(const char *done_path, long long *out) {
+	if (!done_path || !out) {
+		return false;
+	}
+	FILE *f = fopen(done_path, "rb");
+	if (!f) {
+		return false;
+	}
+	char buf[64];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	if (n < 4 || strncmp(buf, "ok ", 3) != 0) {
+		return false;
+	}
+	char *end = NULL;
+	errno = 0;
+	long long size = strtoll(buf + 3, &end, 10);
+	if (errno != 0 || end == buf + 3 || size <= 0) {
+		return false;
+	}
+	if (*end == '\n') {
+		end++;
+	}
+	if (*end != '\0') {
+		return false;
+	}
+	*out = size;
+	return true;
+}
+
+// In-process ownership of a cache entry while a producer writes it. Two
+// slots may play the same song (repeat-one, a quick replay), but only one
+// producer may truncate/finalize that cache path; the other falls back to a
+// temporary stream file instead of interleaving bytes or poisoning .done.
+#define AMP_CACHE_WRITERS 4
+static struct {
+	char path[512];
+	unsigned owner;
+} cache_writers[AMP_CACHE_WRITERS];
+
+static bool amp_cache_claim_writer(const char *path, unsigned owner) {
+	if (!path || !path[0] || !owner) {
+		return false;
+	}
+	bool claimed = false;
+	pthread_mutex_lock(&info_lock);
+	for (int i = 0; i < AMP_CACHE_WRITERS; i++) {
+		if (cache_writers[i].path[0] && strcmp(cache_writers[i].path, path) == 0) {
+			claimed = cache_writers[i].owner == owner;
+			goto done;
+		}
+	}
+	for (int i = 0; i < AMP_CACHE_WRITERS; i++) {
+		if (!cache_writers[i].path[0]) {
+			snprintf(cache_writers[i].path, sizeof(cache_writers[i].path), "%s", path);
+			cache_writers[i].owner = owner;
+			claimed = true;
+			break;
+		}
+	}
+done:
+	pthread_mutex_unlock(&info_lock);
+	return claimed;
+}
+
+static void amp_cache_release_writer(const char *path, unsigned owner) {
+	if (!path || !path[0] || !owner) {
+		return;
+	}
+	pthread_mutex_lock(&info_lock);
+	for (int i = 0; i < AMP_CACHE_WRITERS; i++) {
+		if (cache_writers[i].path[0] && cache_writers[i].owner == owner &&
+			strcmp(cache_writers[i].path, path) == 0) {
+			cache_writers[i].path[0] = '\0';
+			cache_writers[i].owner = 0;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&info_lock);
+}
+
+static bool amp_cache_writer_owned_locked(const char *path, unsigned owner) {
+	if (!path || !path[0] || !owner) {
+		return false;
+	}
+	for (int i = 0; i < AMP_CACHE_WRITERS; i++) {
+		if (cache_writers[i].path[0] && cache_writers[i].owner == owner &&
+			strcmp(cache_writers[i].path, path) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool amp_source_slot_owned(const amp_source_t *st) {
+	if (!st || st->slot_index < 0 || st->slot_index >= 2) {
+		return true;
+	}
+	pthread_mutex_lock(&info_lock);
+	bool owned = st->source_token && slot_source_token[st->slot_index] == st->source_token;
+	pthread_mutex_unlock(&info_lock);
+	return owned;
+}
+
+static bool amp_source_can_finalize(const amp_source_t *st) {
+	if (!st || !st->cache_persist || !st->cache_eligible || !st->cache_claimed || !st->out) {
+		return false;
+	}
+	if (st->slot_index >= 0 && st->slot_index < 2 && !st->source_token) {
+		return false;
+	}
+	pthread_mutex_lock(&info_lock);
+	bool slot_ok = st->slot_index < 0 || st->slot_index >= 2 ||
+				   slot_source_token[st->slot_index] == st->source_token;
+	bool writer_ok = amp_cache_writer_owned_locked(st->cache_claim_path, st->source_token);
+	pthread_mutex_unlock(&info_lock);
+	return slot_ok && writer_ok;
 }
 
 static bool amp_cache_free_bytes(const char *dir, long long *out) {
@@ -1631,7 +1764,7 @@ static uint64_t amp_be64_get(const uint8_t *p) {
 
 static void amp_cache_write_index(const amp_source_t *st) {
 	if (!st || !st->file_path[0] || !st->cache_persist || !st->cache_eligible ||
-		st->slot_index < 0 || st->slot_index >= 2) {
+		!st->cache_claimed || st->slot_index < 0 || st->slot_index >= 2) {
 		return;
 	}
 	char idx_path[540];
@@ -1639,16 +1772,20 @@ static void amp_cache_write_index(const amp_source_t *st) {
 	int count = 0;
 	amp_seek_point_t *copy = NULL;
 	pthread_mutex_lock(&info_lock);
-	count = slot_seek_count[st->slot_index];
-	if (count > 0 && slot_seek_points[st->slot_index]) {
-		copy = malloc((size_t)count * sizeof(*copy));
-		if (copy) {
-			memcpy(copy, slot_seek_points[st->slot_index], (size_t)count * sizeof(*copy));
+	bool owner = slot_source_token[st->slot_index] == st->source_token &&
+				 amp_cache_writer_owned_locked(st->cache_claim_path, st->source_token);
+	if (owner) {
+		count = slot_seek_count[st->slot_index];
+		if (count > 0 && slot_seek_points[st->slot_index]) {
+			copy = malloc((size_t)count * sizeof(*copy));
+			if (copy) {
+				memcpy(copy, slot_seek_points[st->slot_index], (size_t)count * sizeof(*copy));
+			} else {
+				count = 0;
+			}
 		} else {
 			count = 0;
 		}
-	} else {
-		count = 0;
 	}
 	pthread_mutex_unlock(&info_lock);
 	if (count <= 0 || !copy) {
@@ -1735,18 +1872,37 @@ static void amp_cache_finalize_source(amp_source_t *st) {
 	if (!st || !st->cache_persist || !st->cache_eligible || !st->out || !st->file_path[0]) {
 		return;
 	}
+	if (!amp_source_can_finalize(st)) {
+		return;
+	}
 	if (fflush(st->out) != 0) {
 		return;
 	}
 	(void)fsync(fileno(st->out));
+	if (!amp_source_can_finalize(st)) {
+		return;
+	}
+	struct stat stbuf;
+	if (fstat(fileno(st->out), &stbuf) != 0 || !S_ISREG(stbuf.st_mode) ||
+		stbuf.st_size <= AMP_FILE_HEADER_SIZE) {
+		return;
+	}
 	amp_cache_write_index(st);
+	if (!amp_source_can_finalize(st)) {
+		return;
+	}
 	char done[540];
 	amp_cache_sidecar(st->file_path, ".done", done, sizeof(done));
+	char marker[64];
+	int marker_len = snprintf(marker, sizeof(marker), "ok %lld\n", (long long)stbuf.st_size);
+	if (marker_len <= 0 || marker_len >= (int)sizeof(marker)) {
+		return;
+	}
 	FILE *f = fopen(done, "wb");
 	if (!f) {
 		return;
 	}
-	bool ok = fwrite("ok\n", 1, 3, f) == 3 && fflush(f) == 0;
+	bool ok = fwrite(marker, 1, (size_t)marker_len, f) == (size_t)marker_len && fflush(f) == 0;
 	(void)fsync(fileno(f));
 	if (fclose(f) != 0) {
 		ok = false;
@@ -2126,7 +2282,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 			return false;
 		}
 	}
-	if (src->stale(src)) {
+	if (src->stale(src) || !amp_source_slot_owned(st)) {
 		snprintf(error, error_size, "canceled");
 		return false;
 	}
@@ -2147,7 +2303,20 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (st->cache_persist) {
 		long need = st->have_plan && st->total_est > AMP_FILE_HEADER_SIZE ? st->total_est
 																	   : (1024L * 1024L);
-		if (!amp_cache_make_room(st, need)) {
+		bool keep_cache = amp_cache_make_room(st, need);
+		if (keep_cache && !amp_cache_claim_writer(st->file_path, st->source_token)) {
+			// Another slot is already writing this same cache entry. Play this
+			// instance from a private stream file rather than truncating or
+			// interleaving the cache writer's bytes.
+			keep_cache = false;
+		}
+		if (keep_cache && amp_cache_complete(st->file_path, NULL)) {
+			// The entry became complete after choose_slot picked it. Leave the
+			// finished cache intact and stream this instance separately.
+			amp_cache_release_writer(st->file_path, st->source_token);
+			keep_cache = false;
+		}
+		if (!keep_cache) {
 			char fallback[512] = "";
 			if (!amp_cache_path(st->amp_path, st->temp_seq, fallback, sizeof(fallback))) {
 				snprintf(error, error_size, "amp_cache_unavailable");
@@ -2165,8 +2334,14 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 			st->cache_persist = false;
 			st->cache_eligible = false;
 		} else {
-			amp_cache_remove_markers(st->file_path);
+			st->cache_claimed = true;
+			snprintf(st->cache_claim_path, sizeof(st->cache_claim_path), "%s", st->file_path);
 		}
+	}
+	// Any other producer starting on a cache path (seek restart, fallback
+	// path) must drop stale completion markers before truncating it.
+	if (amp_cache_is_path(st->file_path)) {
+		amp_cache_remove_markers(st->file_path);
 	}
 	snprintf(st->scratch_path, sizeof(st->scratch_path), "%.500s.seg", st->file_path);
 	st->out = fopen(st->file_path, "wb");
@@ -2218,14 +2393,22 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		}
 	}
 	st->flushed_pos = st->file_pos;
-	growfile_announce(st->file_path, total_est);
-	growfile_progress(st->file_path, st->file_pos);
+	st->grow_owner = (growfile_owner_t)(st->source_token ? st->source_token : amp_next_source_token());
+	growfile_announce_owner(st->file_path, total_est, st->grow_owner);
+	growfile_progress_owner(st->file_path, st->grow_owner, st->file_pos);
 	// Publish the codec and file readiness together: the decoder asks here
-	// once the producer has opened the stream and written its header.
+	// once the producer has opened the stream and written its header. A
+	// canceled source must never overwrite its replacement's slot metadata.
 	if (st->slot_index >= 0 && st->slot_index < 2) {
 		int seg_count = 0;
 		double *seg_starts = amp_build_seg_starts(&st->list, &seg_count);
 		pthread_mutex_lock(&info_lock);
+		if (slot_source_token[st->slot_index] != st->source_token) {
+			pthread_mutex_unlock(&info_lock);
+			free(seg_starts);
+			snprintf(error, error_size, "canceled");
+			return false;
+		}
 		ampstream_info_t *info = &slot_info[st->slot_index];
 		memset(info, 0, sizeof(*info));
 		info->alac = st->init.is_alac != 0;
@@ -2291,12 +2474,13 @@ static bool amp_flush_visible(amp_source_t *st, char *error, size_t error_size) 
 		snprintf(error, error_size, "amp_disk_write_failed");
 		return false;
 	}
-	growfile_progress(st->file_path, st->file_pos);
+	growfile_progress_owner(st->file_path, st->grow_owner, st->file_pos);
 	st->flushed_pos = st->file_pos;
 	if (st->slot_index >= 0 && st->slot_index < 2) {
 		uint64_t frame = amp_ticks_to_frames(&st->init, st->written_ticks);
 		pthread_mutex_lock(&info_lock);
-		if (slot_seek_points[st->slot_index] != NULL || st->index_seen > 0) {
+		if (slot_source_token[st->slot_index] == st->source_token &&
+			(slot_seek_points[st->slot_index] != NULL || st->index_seen > 0)) {
 			slot_produced_frame[st->slot_index] = frame;
 		}
 		pthread_mutex_unlock(&info_lock);
@@ -2423,8 +2607,8 @@ static int amp_source_do_jump(amp_source_t *st, streambridge_source_t *src, char
 		st->index_seen = 0;
 		st->file_finished = false;
 		__atomic_store_n(&slot_consumed[slot], 0, __ATOMIC_RELAXED);
-		growfile_announce(st->file_path, st->total_est);
-		growfile_progress(st->file_path, st->file_pos);
+		growfile_announce_owner(st->file_path, st->total_est, st->grow_owner);
+		growfile_progress_owner(st->file_path, st->grow_owner, st->file_pos);
 		pthread_mutex_lock(&info_lock);
 		if (slot_source_token[slot] == st->source_token) {
 			amp_points_clear_locked(slot);
@@ -2608,13 +2792,17 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 					continue;
 				}
 			}
+			if (src->stale(src)) {
+				snprintf(error, error_size, "canceled");
+				return -1;
+			}
 			if (!amp_flush_visible(st, error, error_size)) {
 				return -1;
 			}
 			if (st->cache_persist && st->cache_eligible) {
 				amp_cache_finalize_source(st);
 			}
-			growfile_finish(st->file_path, true);
+			growfile_finish_owner(st->file_path, st->grow_owner, true);
 			st->file_finished = true;
 			return 0; // clean end of stream
 		}
@@ -2657,7 +2845,16 @@ static void amp_source_close(streambridge_source_t *src) {
 		st->out = NULL;
 	}
 	if (st->file_path[0] && !st->file_finished) {
-		growfile_finish(st->file_path, false);
+		growfile_finish_owner(st->file_path, st->grow_owner, false);
+	}
+	if (st->cache_claimed) {
+		if (!st->file_finished && st->file_path[0]) {
+			// A stopped/failed cache write is not a playable entry.
+			unlink(st->file_path);
+			amp_cache_remove_markers(st->file_path);
+		}
+		amp_cache_release_writer(st->cache_claim_path, st->source_token);
+		st->cache_claimed = false;
 	}
 	// The slot's codec survives this close on purpose: a short stream can
 	// reach EOF while the decoder is still priming, and the decoder asks for

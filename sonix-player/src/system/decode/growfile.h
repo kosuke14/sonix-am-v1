@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // Reading a file while someone else is still writing it.
 //
@@ -34,18 +35,29 @@
 
 // --- writer side ----------------------------------------------------------
 
+// A writer owner token separates two producers that happen to announce the
+// same path (a cancelled source finishing after its replacement opened it).
+// Progress and finish calls from an old owner are ignored once another owner
+// has announced the path. Callers that only ever have one writer per path can
+// use the plain functions, which use owner 0.
+typedef uint64_t growfile_owner_t;
+
 // `total` is the final size when the server stated it, 0 when it did not.
 void growfile_announce(const char *path, long total);
 void growfile_progress(const char *path, long done);
+void growfile_announce_owner(const char *path, long total, growfile_owner_t owner);
+void growfile_progress_owner(const char *path, growfile_owner_t owner, long done);
 
 // Stores the known total size of a download so that waiting readers and the
 // progress tracker can report it before the transfer has finished. Called by
 // streaming downloads that learn the total from a Content-Range header.
 void growfile_set_total(const char *path, long total);
+void growfile_set_total_owner(const char *path, long total, growfile_owner_t owner);
 
 // End of the download: `ok` false means it died halfway, and waiting readers
 // must stop waiting instead of hanging there.
 void growfile_finish(const char *path, bool ok);
+void growfile_finish_owner(const char *path, growfile_owner_t owner, bool ok);
 
 // True while that path is being written.
 bool growfile_is_growing(const char *path);

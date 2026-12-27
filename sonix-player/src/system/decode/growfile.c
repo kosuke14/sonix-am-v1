@@ -13,6 +13,7 @@
 
 typedef struct {
 	char path[512];
+	growfile_owner_t owner;
 	long done;	// bytes written so far
 	long total; // final size, 0 when the server did not say
 	bool active;
@@ -47,7 +48,7 @@ static slot_t *find_locked(const char *path) {
 	return NULL;
 }
 
-void growfile_announce(const char *path, long total) {
+void growfile_announce_owner(const char *path, long total, growfile_owner_t owner) {
 	if (!path) {
 		return;
 	}
@@ -65,6 +66,7 @@ void growfile_announce(const char *path, long total) {
 	}
 	if (slot) {
 		snprintf(slot->path, sizeof(slot->path), "%s", path);
+		slot->owner = owner;
 		slot->done = 0;
 		slot->total = total;
 		slot->active = true;
@@ -83,10 +85,12 @@ void growfile_announce(const char *path, long total) {
 	pthread_mutex_unlock(&lock);
 }
 
-void growfile_progress(const char *path, long done) {
+void growfile_announce(const char *path, long total) { growfile_announce_owner(path, total, 0); }
+
+void growfile_progress_owner(const char *path, growfile_owner_t owner, long done) {
 	pthread_mutex_lock(&lock);
 	slot_t *slot = find_locked(path);
-	if (slot) {
+	if (slot && slot->owner == owner) {
 		slot->done = done;
 	}
 	// Broadcast regardless: a reader waiting on a path that has since been
@@ -95,25 +99,31 @@ void growfile_progress(const char *path, long done) {
 	pthread_mutex_unlock(&lock);
 }
 
-void growfile_set_total(const char *path, long total) {
+void growfile_progress(const char *path, long done) { growfile_progress_owner(path, 0, done); }
+
+void growfile_set_total_owner(const char *path, long total, growfile_owner_t owner) {
 	pthread_mutex_lock(&lock);
 	slot_t *slot = find_locked(path);
-	if (slot) {
+	if (slot && slot->owner == owner) {
 		slot->total = total;
 	}
 	pthread_mutex_unlock(&lock);
 }
 
-void growfile_finish(const char *path, bool ok) {
+void growfile_set_total(const char *path, long total) { growfile_set_total_owner(path, total, 0); }
+
+void growfile_finish_owner(const char *path, growfile_owner_t owner, bool ok) {
 	pthread_mutex_lock(&lock);
 	slot_t *slot = find_locked(path);
-	if (slot) {
+	if (slot && slot->owner == owner) {
 		slot->active = false;
 		slot->failed = !ok;
 	}
 	pthread_cond_broadcast(&grew);
 	pthread_mutex_unlock(&lock);
 }
+
+void growfile_finish(const char *path, bool ok) { growfile_finish_owner(path, 0, ok); }
 
 bool growfile_prefix_is_growing(const char *prefix) {
 	if (!prefix || !*prefix) {

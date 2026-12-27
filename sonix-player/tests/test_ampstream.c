@@ -9,6 +9,7 @@
 #include "src/system/streaming/ampkey.h"
 #include "src/system/streaming/ampnative.h"
 #include "src/system/core/config.h"
+#include "src/system/decode/growfile.h"
 #include "src/system/net/http.h"
 
 #include <assert.h>
@@ -431,6 +432,7 @@ typedef struct {
 } key_call_t;
 static key_call_t g_key_calls_log[8];
 static int g_key_call_count;
+static int g_key_delay_ms;
 
 bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
 	(void)error;
@@ -463,6 +465,9 @@ bool ampkey_fetch(const char *adam_id, const char *key_uri, ampfairplay_key_t *o
 				  size_t error_size) {
 	(void)error;
 	(void)error_size;
+	if (g_key_delay_ms > 0) {
+		usleep((useconds_t)g_key_delay_ms * 1000);
+	}
 	if (g_key_call_count < (int)(sizeof(g_key_calls_log) / sizeof(g_key_calls_log[0]))) {
 		key_call_t *log = &g_key_calls_log[g_key_call_count++];
 		snprintf(log->adam, sizeof(log->adam), "%s", adam_id);
@@ -645,6 +650,33 @@ static bool wait_for_file(const char *path, int timeout_ms) {
 		usleep(20 * 1000);
 	}
 	return access(path, F_OK) == 0;
+}
+
+static bool cache_marker_matches(const char *amp_path, const char *done_path) {
+	struct stat ast, dst;
+	if (stat(amp_path, &ast) != 0 || stat(done_path, &dst) != 0) {
+		return false;
+	}
+	FILE *f = fopen(done_path, "rb");
+	if (!f) {
+		return false;
+	}
+	char buf[64];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	long long marked = 0;
+	return n > 3 && sscanf(buf, "ok %lld", &marked) == 1 && marked == (long long)ast.st_size;
+}
+
+static bool wait_for_cache_marker(const char *amp_path, const char *done_path, int timeout_ms) {
+	for (int waited = 0; waited <= timeout_ms; waited += 20) {
+		if (cache_marker_matches(amp_path, done_path)) {
+			return true;
+		}
+		usleep(20 * 1000);
+	}
+	return cache_marker_matches(amp_path, done_path);
 }
 
 static int resume_test_reverse_order(char paths[][AMP_PATH_MAX], int max, int *selected) {
@@ -1157,6 +1189,64 @@ int main(void) {
 	assert(g_playback_calls == calls_both_cached);
 	fprintf(stderr, "cache while playing: complete track and next prefetch persist offline\n");
 
+	// ---- completion markers are size-checked, so stale/old markers cannot
+	// turn a rewritten or truncated cache file into a complete track ----
+	assert(cache_marker_matches(cache_a, cache_a_done));
+	FILE *bad_marker = fopen(cache_a_done, "wb");
+	assert(bad_marker && fwrite("ok 1\n", 1, 5, bad_marker) == 5);
+	fclose(bad_marker);
+	ampstream_reset();
+	load_page();
+	int calls_bad_marker = g_playback_calls;
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *bad_bridge = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(bad_bridge);
+	assert(amp_read_some(g_paths[0], 4096));
+	assert(g_playback_calls == calls_bad_marker + 1); // not accepted as cached
+	assert(wait_for_cache_marker(cache_a, cache_a_done, 3000));
+	ampstream_release(bad_bridge);
+
+	bad_marker = fopen(cache_a_done, "wb");
+	assert(bad_marker && fwrite("ok\n", 1, 3, bad_marker) == 3);
+	fclose(bad_marker);
+	ampstream_reset();
+	load_page();
+	int calls_old_marker = g_playback_calls;
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *old_bridge = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(old_bridge);
+	assert(amp_read_some(g_paths[0], 4096));
+	assert(g_playback_calls == calls_old_marker + 1); // old marker format rejected
+	assert(wait_for_cache_marker(cache_a, cache_a_done, 3000));
+	ampstream_release(old_bridge);
+	fprintf(stderr, "cache markers validate the exact file size\n");
+
+	// ---- growfile writer ownership: a stale close cannot finish its
+	// replacement's slot ----
+	char grow_path[700];
+	snprintf(grow_path, sizeof(grow_path), "%s/growfile-owner-test.amp", g_sd_root);
+	FILE *grow_seed = fopen(grow_path, "wb");
+	assert(grow_seed && fwrite("seed", 1, 4, grow_seed) == 4);
+	fclose(grow_seed);
+	growfile_announce_owner(grow_path, 100, 11);
+	growfile_progress_owner(grow_path, 11, 40);
+	growfile_announce_owner(grow_path, 200, 22);
+	growfile_progress_owner(grow_path, 11, 60);
+	growfile_finish_owner(grow_path, 11, false);
+	assert(growfile_is_growing(grow_path));
+	long grow_done = 0, grow_total = 0;
+	growfile_t *grow_reader = growfile_open(grow_path);
+	assert(grow_reader != NULL);
+	growfile_progress_owner(grow_path, 22, 120);
+	assert(growfile_span(grow_reader, &grow_done, &grow_total));
+	assert(grow_done == 120 && grow_total == 200);
+	growfile_finish_owner(grow_path, 22, true);
+	assert(!growfile_is_growing(grow_path));
+	assert(!growfile_span(grow_reader, &grow_done, &grow_total));
+	growfile_close(grow_reader);
+	unlink(grow_path);
+	fprintf(stderr, "growfile owner stops stale finish/progress\n");
+
 	// ---- resume state survives a shutdown-style flush, clears on local play ----
 	ampstream_resume_clear();
 	ampapi_song_t resume_song;
@@ -1251,7 +1341,10 @@ int main(void) {
 		}
 		fclose(df);
 		FILE *mf = fopen(done, "wb");
-		assert(mf && fwrite("ok\n", 1, 3, mf) == 3);
+		char marker[64];
+		int marker_len = snprintf(marker, sizeof(marker), "ok %lld\n",
+								  (long long)(sizeof(dummy_header) + 200 * sizeof(zeros)));
+		assert(mf && marker_len > 0 && fwrite(marker, 1, (size_t)marker_len, mf) == (size_t)marker_len);
 		fclose(mf);
 		struct utimbuf tb = {.actime = 1700000000 + k * 100, .modtime = 1700000000 + k * 100};
 		assert(utime(p, &tb) == 0);
@@ -1292,6 +1385,49 @@ int main(void) {
 	assert(setenv("SONIX_TEST_SD_ROOT", g_sd_root, 1) == 0);
 	config_set_int("applemusic", "cache_play", 0);
 	fprintf(stderr, "cache eviction removes the oldest entry under the cap\n");
+
+	// ---- two producers for the same song: the second cannot share/truncate
+	// the cache entry while the cancelled first writer is still alive ----
+	// A slow key fetch keeps the old producer writing the cache file past the
+	// 150 ms prepare wait. The replay must use its own temporary stream file;
+	// the old producer's delayed close/shutdown must not corrupt it.
+	config_set_int("applemusic", "cache_play", 1);
+	config_set_int("applemusic", "cache_max_mb", 2);
+	ampstream_reset();
+	ampstream_cache_clear();
+	assert(access(cache_a, F_OK) != 0);
+	g_key_delay_ms = 500;
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *race0 = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(race0);
+	assert(wait_for_file(cache_a, 3000)); // writer created/truncated the cache entry
+	// Replaying the same queued song while the first lease is live starts a
+	// second source (repeat-one shape) before the slow first writer exits.
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	ampstream_release(race0);
+	streambridge_t *race1 = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(race1);
+	ampstream_info_t race_info;
+	ampstream_file_t *race_file = NULL;
+	assert(ampstream_file_open(g_paths[0], &race_info, &race_file));
+	uint8_t race_all[4096];
+	size_t race_have = 0;
+	for (;;) {
+		size_t got = ampstream_file_read(race_file, race_all + race_have, sizeof(race_all) - race_have);
+		if (!got) {
+			break;
+		}
+		race_have += got;
+		assert(race_have < sizeof(race_all));
+	}
+	assert(!ampstream_file_failed(race_file));
+	ampstream_file_close(race_file);
+	assert(race_have > 150); // full two-segment fixture, not a truncated file
+	ampstream_release(race1);
+	g_key_delay_ms = 0;
+	config_set_int("applemusic", "cache_play", 0);
+	fprintf(stderr, "same-song concurrent writer uses an isolated stream file\n");
 
 	// ---- teardown ----
 	ampstream_reset();
