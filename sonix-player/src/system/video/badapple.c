@@ -60,6 +60,10 @@ static uint16_t g_expand[256][8];
 static bool g_expand_ready;
 static uint32_t g_start_wall_ms;
 static uint32_t g_paused_at_ms;
+static bool g_loop;
+static volatile uint32_t g_loop_generation;
+static uint32_t g_last_loop_gen;
+static char g_audio_path[768];
 
 static drmp3 g_mp3;
 static bool g_mp3_ready;
@@ -72,6 +76,7 @@ static volatile bool g_stop_requested;
 static volatile bool g_pause_requested;
 static volatile bool g_audio_ready;
 static volatile bool g_audio_done;
+static volatile bool g_audio_failed;
 static volatile uint32_t g_audio_clock_ms;
 static volatile uint32_t g_audio_done_ms;
 static volatile uint32_t g_audio_done_wall_ms;
@@ -148,6 +153,22 @@ static bool pcm_delay_remaining(void) {
 	return snd_pcm_delay(g_pcm, &delay) >= 0 && delay > 0;
 }
 
+static bool reopen_audio_for_loop(void) {
+	drmp3_uninit(&g_mp3);
+	if (!drmp3_init_file(&g_mp3, g_audio_path, NULL)) {
+		fprintf(stderr, "badapple: cannot reopen audio %s\n", g_audio_path);
+		g_mp3_ready = false;
+		return false;
+	}
+	if (g_mp3.sampleRate != g_audio_rate || g_mp3.channels != g_audio_channels) {
+		fprintf(stderr, "badapple: audio format changed on loop\n");
+		drmp3_uninit(&g_mp3);
+		g_mp3_ready = false;
+		return false;
+	}
+	return true;
+}
+
 static void *audio_thread_fn(void *arg) {
 	(void)arg;
 	int16_t decoded[BADAPPLE_AUDIO_CHUNK];
@@ -190,7 +211,35 @@ static void *audio_thread_fn(void *arg) {
 			got = drmp3_read_pcm_frames_s16(&g_mp3, BADAPPLE_AUDIO_CHUNK, stereo);
 		}
 		if (got == 0) {
-			break;
+			if (!g_loop) {
+				break;
+			}
+			// Play the last period out first, so the loop restarts exactly where
+			// this pass's sound ended. A pause raised meanwhile waits too.
+			while (!g_stop_requested) {
+				update_audio_clock(written);
+				if (!pcm_delay_remaining()) {
+					break;
+				}
+				usleep(20 * 1000);
+			}
+			while (!g_stop_requested && g_pause_requested) {
+				usleep(10 * 1000);
+			}
+			if (g_stop_requested) {
+				break;
+			}
+			if (g_pcm && snd_pcm_prepare(g_pcm) < 0) {
+				fprintf(stderr, "badapple: could not prepare audio for loop\n");
+			}
+			if (!reopen_audio_for_loop()) {
+				g_audio_failed = true;
+				break;
+			}
+			written = 0;
+			g_audio_clock_ms = 0;
+			g_loop_generation++;
+			continue;
 		}
 
 		swvolume_apply_s16(stereo, (int)(got * 2));
@@ -222,7 +271,7 @@ static void *audio_thread_fn(void *arg) {
 		}
 	}
 
-	if (!g_stop_requested) {
+	if (!g_stop_requested && !g_audio_failed) {
 		// Let the last period on the card play out, with the clock moving
 		// alongside it, before calling the audio finished.
 		while (!g_stop_requested) {
@@ -250,11 +299,14 @@ static void close_pcm(void) {
 	}
 }
 
-bool badapple_play(const char *video_path, const char *audio_path) {
-	if (!video_path || !video_path[0] || !audio_path || !audio_path[0]) {
+bool badapple_play(const char *video_path, const char *audio_path, bool loop) {
+	if (!video_path || !video_path[0] || !audio_path || !audio_path[0] ||
+	    strlen(audio_path) >= sizeof(g_audio_path)) {
 		return false;
 	}
 	badapple_stop();
+	snprintf(g_audio_path, sizeof(g_audio_path), "%s", audio_path);
+	g_loop = loop;
 
 	audio_stop();
 	for (int i = 0; i < 50 && audio_device_is_open(); i++) {
@@ -310,9 +362,12 @@ bool badapple_play(const char *video_path, const char *audio_path) {
 
 	g_last_frame = UINT32_MAX;
 	g_audio_done = false;
+	g_audio_failed = false;
 	g_audio_clock_ms = 0;
 	g_audio_done_ms = 0;
 	g_audio_done_wall_ms = 0;
+	g_loop_generation = 0;
+	g_last_loop_gen = 0;
 	g_stop_requested = false;
 	g_pause_requested = false;
 	g_start_wall_ms = now_ms();
@@ -351,6 +406,11 @@ void badapple_stop(void) {
 	g_rgb = NULL;
 	g_audio_ready = false;
 	g_audio_done = false;
+	g_audio_failed = false;
+	g_loop = false;
+	g_loop_generation = 0;
+	g_last_loop_gen = 0;
+	g_audio_path[0] = '\0';
 	g_last_frame = UINT32_MAX;
 	g_fps = 0;
 	g_state = BADAPPLE_STOPPED;
@@ -400,32 +460,65 @@ bool badapple_tick(void) {
 		return false;
 	}
 
-	uint32_t now = now_ms();
-	uint32_t clock_now = (g_state == BADAPPLE_PAUSED) ? g_paused_at_ms : now;
-	uint32_t elapsed_ms;
-	if (g_audio_ready) {
-		if (g_audio_done) {
-			elapsed_ms = g_audio_done_ms + (clock_now - g_audio_done_wall_ms);
-		} else {
-			elapsed_ms = g_audio_clock_ms;
-		}
-	} else {
-		elapsed_ms = clock_now - g_start_wall_ms;
+	if (g_audio_ready && g_audio_failed) {
+		g_state = BADAPPLE_ERROR;
+		return false;
 	}
 
-	uint32_t frame = (uint32_t)(((uint64_t)elapsed_ms * g_fps) / 1000u);
+	uint32_t now = now_ms();
+	uint32_t clock_now = (g_state == BADAPPLE_PAUSED) ? g_paused_at_ms : now;
 	uint32_t frames = badapple_video_frame_count(g_video);
-	if (frame >= frames) {
-		if (g_audio_ready && !g_audio_done) {
-			// Hold the final picture while the audio tail finishes.
-			if (g_last_frame != frames - 1) {
+	uint32_t frame;
+	if (g_loop) {
+		uint32_t generation = g_loop_generation;
+		if (generation != g_last_loop_gen) {
+			g_last_loop_gen = generation;
+			g_last_frame = UINT32_MAX;
+		}
+		if (g_audio_ready) {
+			uint32_t elapsed_ms = g_audio_clock_ms;
+			frame = (uint32_t)(((uint64_t)elapsed_ms * g_fps) / 1000u);
+			if (frame >= frames) {
+				// Hold the final picture for the short audio tail until the
+				// audio thread starts the next pass and bumps the generation.
 				frame = frames - 1;
-			} else {
-				return true;
 			}
 		} else {
-			g_state = BADAPPLE_FINISHED;
-			return false;
+			uint32_t elapsed_ms = clock_now - g_start_wall_ms;
+			uint32_t loop_ms = (uint32_t)(((uint64_t)frames * 1000u) / g_fps);
+			if (loop_ms == 0) {
+				loop_ms = 1;
+			}
+			uint32_t loop_elapsed = elapsed_ms % loop_ms;
+			frame = (uint32_t)(((uint64_t)loop_elapsed * g_fps) / 1000u);
+			if (frame >= frames) {
+				frame = frames - 1;
+			}
+		}
+	} else {
+		uint32_t elapsed_ms;
+		if (g_audio_ready) {
+			if (g_audio_done) {
+				elapsed_ms = g_audio_done_ms + (clock_now - g_audio_done_wall_ms);
+			} else {
+				elapsed_ms = g_audio_clock_ms;
+			}
+		} else {
+			elapsed_ms = clock_now - g_start_wall_ms;
+		}
+		frame = (uint32_t)(((uint64_t)elapsed_ms * g_fps) / 1000u);
+		if (frame >= frames) {
+			if (g_audio_ready && !g_audio_done) {
+				// Hold the final picture while the audio tail finishes.
+				if (g_last_frame != frames - 1) {
+					frame = frames - 1;
+				} else {
+					return true;
+				}
+			} else {
+				g_state = BADAPPLE_FINISHED;
+				return false;
+			}
 		}
 	}
 	if (frame != g_last_frame) {

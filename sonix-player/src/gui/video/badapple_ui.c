@@ -2,9 +2,11 @@
 
 #include <stdio.h>
 
+#include "src/gui/shell/confirm.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/topbar.h"
 #include "src/system/core/respath.h"
+#include "src/system/device/power.h"
 #include "src/system/video/badapple.h"
 #include "src/system/core/panel.h"
 
@@ -19,6 +21,7 @@ static bool ui_suspended;
 static bool was_playing_before_suspend;
 static bool press_active;
 static uint32_t press_started_ms;
+static bool screen_held;
 
 static void stop_and_exit(void) {
 	press_active = false;
@@ -27,6 +30,10 @@ static void stop_and_exit(void) {
 	}
 	badapple_stop();
 	display_video_leave();
+	if (screen_held) {
+		power_hold_screen_on(false);
+		screen_held = false;
+	}
 	ui_suspended = false;
 	was_playing_before_suspend = false;
 	back_btn_force_hidden(false);
@@ -69,15 +76,12 @@ static void tick_timer_cb(lv_timer_t *timer) {
 	}
 }
 
-void badapple_open(void) {
+static void start_playback(bool loop) {
 	if (!display_video_supported()) {
 		gui_notify_popup("badapple_unsupported");
 		return;
 	}
-	if (!badapple_screen) {
-		return;
-	}
-	if (badapple_is_active()) {
+	if (!badapple_screen || badapple_is_active()) {
 		return;
 	}
 
@@ -86,6 +90,12 @@ void badapple_open(void) {
 	press_active = false;
 	ui_suspended = false;
 	was_playing_before_suspend = false;
+	if (!screen_held) {
+		// Auto screen-off would otherwise blank the panel in the middle of the
+		// clip and suspend it. A manual power press still turns it off.
+		power_hold_screen_on(true);
+		screen_held = true;
+	}
 
 	switch_screen(badapple_screen);
 	if (!display_video_enter()) {
@@ -96,7 +106,7 @@ void badapple_open(void) {
 	}
 	display_video_set_landscape(true);
 	badapple_redraw();
-	if (!badapple_play(BADAPPLE_VIDEO_PATH, BADAPPLE_AUDIO_PATH)) {
+	if (!badapple_play(BADAPPLE_VIDEO_PATH, BADAPPLE_AUDIO_PATH, loop)) {
 		stop_and_exit();
 		back_btn_cb(NULL);
 		gui_notify_popup("badapple_missing_files");
@@ -114,6 +124,28 @@ void badapple_open(void) {
 	if (tick_timer) {
 		lv_timer_resume(tick_timer);
 	}
+}
+
+static void badapple_loop_cb(void *user) {
+	(void)user;
+	start_playback(true);
+}
+
+static void badapple_once_cb(void *user) {
+	(void)user;
+	start_playback(false);
+}
+
+void badapple_open(void) {
+	if (!display_video_supported()) {
+		gui_notify_popup("badapple_unsupported");
+		return;
+	}
+	if (!badapple_screen || badapple_is_active()) {
+		return;
+	}
+	confirm_show_with_cancel("badapple_loop_title", "badapple_loop_note", "badapple_loop_yes", badapple_loop_cb,
+				 NULL, "badapple_loop_no", badapple_once_cb, NULL);
 }
 
 void badapple_ui_suspend(void) {

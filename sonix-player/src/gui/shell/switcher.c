@@ -13,6 +13,7 @@
 #include "src/gui/library/libraryscan.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/gestures.h"
+#include "src/gui/shell/gridpage.h"
 #include "src/gui/library/music.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/theme.h"
@@ -773,8 +774,13 @@ static bool (*active_back_guard(void))(void) {
 	return NULL;
 }
 
+static void back_transition_show_cb(void *user) { load_screen((lv_obj_t *)user); }
+
 void back_btn_cb(lv_event_t *e) {
 	(void)e;
+	if (gridpage_transition_active()) {
+		return;
+	}
 
 	// The player sits on top of everything else, so it is what the chevron
 	// dismisses first.
@@ -808,7 +814,15 @@ void back_btn_cb(lv_event_t *e) {
 	}
 
 	lv_obj_t *previous = history_pop();
-	load_screen(previous ? previous : main_menu_screen);
+	previous = previous ? previous : main_menu_screen;
+	// A page opened by an animated tile expands into place; the chevron and the
+	// back key fold it back into that same tile. Swipe-back has already played
+	// its own slide, so it lands directly.
+	if (!back_anim_running &&
+	    gridpage_transition_back(lv_screen_active(), previous, back_transition_show_cb, previous)) {
+		return;
+	}
+	load_screen(previous);
 }
 
 void switch_screen_cb(lv_event_t *e) {

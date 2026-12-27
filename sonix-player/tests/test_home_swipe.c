@@ -62,6 +62,12 @@ const theme_palette_t *theme(void) {
 }
 void theme_notify_screen_shown(lv_obj_t *screen) { (void)screen; }
 void theme_register_refresh(void (*fn)(void)) { (void)fn; }
+bool gridpage_transition_active(void) { return false; }
+bool gridpage_transition_back(lv_obj_t *current_screen, lv_obj_t *previous_screen,
+                              void (*show_previous)(void *user), void *user) {
+    (void)current_screen; (void)previous_screen; (void)show_previous; (void)user;
+    return false;
+}
 
 static lv_point_t point;
 static lv_indev_state_t state;

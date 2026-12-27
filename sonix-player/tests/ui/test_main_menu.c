@@ -764,6 +764,9 @@ static void check_strip_text_lines(lv_obj_t *strip, int expected_lines, const ch
 	}
 }
 
+static void test_show_previous_cb(void *user) { lv_screen_load((lv_obj_t *)user); }
+#define TRANSITION_CHECK_STEP 90
+
 // The tile-to-page transition: a tap must not load the destination at once,
 // the overlay must front-load its growth (easeOutQuart), ignore a second tap
 // while it runs, and hand over to the destination before cleaning itself up.
@@ -815,6 +818,27 @@ static void check_transition(lv_obj_t *grid) {
 	lv_timer_handler();
 	assert(!gridpage_transition_active());
 	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+
+	// Going back from a page opened by the tile transition reverses it: the
+	// destination fades into its background, the previous page loads underneath,
+	// and the card shrinks back to the originating tile before fading out.
+	gridpage_transition_set_instant(false);
+	assert(gridpage_transition_back(streaming_screen, main_menu_screen, test_show_previous_cb, main_menu_screen));
+	assert(gridpage_transition_active());
+	assert(lv_screen_active() == streaming_screen);
+	lv_tick_inc(TRANSITION_CHECK_STEP);
+	lv_timer_handler();
+	assert(lv_screen_active() == main_menu_screen);
+	assert(gridpage_transition_active());
+	lv_tick_inc(320);
+	lv_timer_handler();
+	assert(gridpage_transition_active());
+	lv_tick_inc(120);
+	lv_timer_handler();
+	assert(!gridpage_transition_active());
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+	// A second back without a forward transition does not invent an animation.
+	assert(!gridpage_transition_back(streaming_screen, main_menu_screen, test_show_previous_cb, main_menu_screen));
 
 	// The action-backed tiles (Music opens the file browser or the library)
 	// take the same route: the expansion runs first, then the action switches.

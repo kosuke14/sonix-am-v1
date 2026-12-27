@@ -93,8 +93,17 @@ void gridpage_show_empty(lv_obj_t *grid, lv_obj_t *panel, bool empty);
 void gridpage_transition_open(lv_obj_t *origin, lv_obj_t *target_screen);
 void gridpage_transition_action(lv_obj_t *origin, void (*action)(void));
 
-// True while the expanding overlay is on screen and swallowing input.
+// True while the transition overlay is on screen and swallowing input.
 bool gridpage_transition_active(void);
+
+// The way back from a page opened with gridpage_transition_open/action: when
+// `current_screen` was opened from `previous_screen` with one of those calls,
+// fades the destination to its background, loads `previous_screen` through
+// `show_previous`, then shrinks a tile-shaped card back to the originating tile
+// and fades it out. Returns false without calling show_previous when there is no
+// matching forward transition (or while another transition is running).
+bool gridpage_transition_back(lv_obj_t *current_screen, lv_obj_t *previous_screen,
+			      void (*show_previous)(void *user), void *user);
 
 // Skips the animation and opens immediately. The headless UI suites set this
 // so a synthetic tap lands on its destination without driving LVGL's clock.

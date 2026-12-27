@@ -1033,7 +1033,8 @@ static bool is_ini(const char *name) {
 static void check_strings(const char *language_dir) {
 	static const char *const KEYS[] = {
 		"badapple", "addon_badapple_note", "badapple_missing_files", "badapple_unsupported",
-		"badapple_play_failed",
+		"badapple_play_failed", "badapple_loop_title", "badapple_loop_note",
+		"badapple_loop_yes", "badapple_loop_no",
 		"calculator", "calculator_error", "notes", "notes_new", "notes_empty",
 		"notes_more", "notes_placeholder", "notes_saved", "notes_cannot_save",
 		"notes_cannot_open", "notes_too_long", "music_years", "music_most_played",

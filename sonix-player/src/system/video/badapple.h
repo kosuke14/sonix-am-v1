@@ -12,9 +12,11 @@ typedef enum {
 } badapple_state_t;
 
 // Opens the packed clip and its MP3 track, takes the ALSA output away from the
-// music player and starts decoding. The caller owns the framebuffer's direct
-// video mode before calling this and calls badapple_tick() from the GUI thread.
-bool badapple_play(const char *video_path, const char *audio_path);
+// music player and starts decoding. `loop` repeats the clip from the start when
+// the last frame and the audio tail have finished; false ends at the clip's
+// natural end. The caller owns the framebuffer's direct video mode before
+// calling this and calls badapple_tick() from the GUI thread.
+bool badapple_play(const char *video_path, const char *audio_path, bool loop);
 void badapple_stop(void);
 
 void badapple_pause(void);
