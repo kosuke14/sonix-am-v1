@@ -138,6 +138,7 @@ void audiobooks_open(void) { switch_screen(audiobooks_screen); }
  * home menu whether Books took its Audiobooks slot. */
 bool main_menu_books(void) { return config_get_bool("ui", "home_books", false); }
 void flappybird_open(void) { /* not reached from this test */ }
+void badapple_open(void) { /* the video page has its own host test */ }
 /* The games' page chrome: the way back in the header, and the status bar and
  * volume overlay a game hides while it is on screen. The games are opened
  * from More in this suite, so the shell they hide is a stub. */
@@ -1031,6 +1032,8 @@ static bool is_ini(const char *name) {
  * labelled "notes_new" on a Japanese player and nobody notices. */
 static void check_strings(const char *language_dir) {
 	static const char *const KEYS[] = {
+		"badapple", "addon_badapple_note", "badapple_missing_files", "badapple_unsupported",
+		"badapple_play_failed",
 		"calculator", "calculator_error", "notes", "notes_new", "notes_empty",
 		"notes_more", "notes_placeholder", "notes_saved", "notes_cannot_save",
 		"notes_cannot_open", "notes_too_long", "music_years", "music_most_played",
@@ -1188,13 +1191,14 @@ static void check_more_page(gui_config_t *cfg, const char *tag) {
 	assert(has_entry(shown, tr("2048")));
 	assert(has_entry(shown, tr("snake")));
 	assert(has_entry(shown, tr("dino")));
+	assert(has_entry(shown, tr("badapple")));
 
 	// Dark/Light use full-colour section art, not enlarged toolbar glyphs.
 	// This also runs after theme changes, catching stale icon sources.
 	if (theme_get_kind() == THEME_KIND_DARK || theme_get_kind() == THEME_KIND_LIGHT) {
-		const char *labels[] = {"2048", "snake", "dino", "Tag Manager", "pet", "vault"};
+		const char *labels[] = {"2048", "snake", "dino", "badapple", "Tag Manager", "pet", "vault"};
 		const lv_image_dsc_t *art[] = {
-			&icon_menu_game_2048, &icon_menu_game_snake, &icon_menu_game_dino,
+			&icon_menu_game_2048, &icon_menu_game_snake, &icon_menu_game_dino, &icon_menu_badapple,
 			&icon_menu_tag_manager, &icon_menu_pet, &icon_menu_vault,
 		};
 		assert(tiles);

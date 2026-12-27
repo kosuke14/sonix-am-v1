@@ -70,6 +70,7 @@ static const addon_t ADDONS[] = {
 	{"snake", "snake", "addon_snake_note", "plugins_section_games"},
 	{"dino", "dino", "addon_dino_note", "plugins_section_games"},
 	{"pet", "pet", "addon_pet_note", "plugins_section_games"},
+	{"badapple", "badapple", "addon_badapple_note", "plugins_section_games"},
 };
 
 int addons_count(void) { return (int)(sizeof(ADDONS) / sizeof(ADDONS[0])); }
@@ -122,6 +123,7 @@ static bool addon_is_default_on(const char *id) {
 	if (strcmp(id, "crossfeed") == 0) return true;
 	if (strcmp(id, "channel_balance") == 0) return true;
 	if (strcmp(id, "volume_limit") == 0) return true;
+	if (strcmp(id, "badapple") == 0) return true;
 	return false;
 }
 

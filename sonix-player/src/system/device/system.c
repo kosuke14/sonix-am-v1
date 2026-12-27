@@ -39,6 +39,7 @@
 #include "src/system/audio/usbhostprobe.h"
 #include "src/system/audio/waveform.h"
 #include "src/system/video/videoplayer.h"
+#include "src/system/video/badapple.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/library/audiobookdb.h"
 #include "src/system/audio/eq.h"
@@ -1817,6 +1818,44 @@ static void run_mapped_action(keymap_button_t button) {
 }
 
 static void handle_key_press(const char *node, int code, bool headset) {
+	// While Bad Apple owns the panel, the side transport keys must not wake
+	// the music player underneath it: Play pauses the clip, Back/Home leave,
+	// and the other transport keys are simply swallowed. Volume and power
+	// still fall through to their usual handlers.
+	if (badapple_is_active()) {
+		if (!headset) {
+			keymap_button_t button = keymap_button_for_code(code);
+			if (button != KEYMAP_BTN_COUNT) {
+				switch (effective_action(button)) {
+				case KEYMAP_ACTION_PLAY_PAUSE:
+					badapple_toggle_pause();
+					return;
+				case KEYMAP_ACTION_BACK:
+				case KEYMAP_ACTION_HOME:
+					run_mapped_action(button);
+					return;
+				case KEYMAP_ACTION_PREV:
+				case KEYMAP_ACTION_NEXT:
+				case KEYMAP_ACTION_PLAYER:
+					return;
+				default:
+					break;
+				}
+			}
+		} else {
+			switch (code) {
+			case KEY_PLAYPAUSE:
+				badapple_toggle_pause();
+				return;
+			case KEY_NEXTSONG:
+			case KEY_PREVIOUSSONG:
+				return;
+			default:
+				break;
+			}
+		}
+	}
+
 	// In video mode transport actions have video-specific meanings (next and
 	// previous seek rather than changing the music queue). Resolve the side
 	// button's effective mapping first, though: the second tap of a double-click

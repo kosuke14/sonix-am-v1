@@ -23,6 +23,7 @@
 #include "src/system/device/power.h"
 #include "src/system/device/screensaverpics.h"
 #include "src/gui/video/videoplayer_ui.h"
+#include "src/gui/video/badapple_ui.h"
 
 // Movement that turns a press into a drag, and how long the slide that follows
 // the release lasts. The dismiss threshold itself is a quarter of the screen,
@@ -1066,6 +1067,9 @@ static void finish_hide(void) {
 	// Resume video if it was paused for the screensaver/screen-off.
 	if (videoplayer_ui_is_suspended()) {
 		videoplayer_ui_resume();
+	}
+	if (badapple_ui_is_suspended()) {
+		badapple_ui_resume();
 	}
 }
 

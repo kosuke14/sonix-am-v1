@@ -50,6 +50,9 @@
 void videoplayer_ui_suspend(void) {}
 void videoplayer_ui_resume(void) {}
 bool videoplayer_ui_is_suspended(void) { return false; }
+void badapple_ui_suspend(void) {}
+void badapple_ui_resume(void) {}
+bool badapple_ui_is_suspended(void) { return false; }
 
 lv_font_t font_ui_14, font_ui_16, font_ui_18, font_ui_20, font_ui_20_bold;
 lv_font_t font_ui_22, font_ui_22_bold, font_ui_24, font_ui_24_bold;

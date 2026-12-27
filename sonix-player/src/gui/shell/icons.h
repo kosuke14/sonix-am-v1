@@ -351,6 +351,9 @@ extern lv_image_dsc_t icon_menu_yt_podcasts;
 
 extern lv_image_dsc_t icon_infinity;
 
+extern lv_image_dsc_t icon_menu_badapple;
+extern lv_image_dsc_t icon_badapple;
+
 /* ICONSET-REGISTRY-START
  * An SD icon set swaps the pixels behind a built-in descriptor in place;
  * the id is the set file's name (<id>.png in Icons/<set>/).

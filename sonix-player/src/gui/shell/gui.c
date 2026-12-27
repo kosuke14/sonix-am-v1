@@ -54,6 +54,7 @@
 #include "src/gui/library/pictureview.h"
 #include "src/gui/library/textview.h"
 #include "src/gui/video/videoplayer_ui.h"
+#include "src/gui/video/badapple_ui.h"
 #include "src/gui/calculator/calculator.h"
 #include "src/gui/pet/petpage.h"
 #include "src/gui/notes/noteeditor.h"
@@ -824,6 +825,9 @@ void gui_init(gui_config_t *cfg) {
 	}
 	if (addons_enabled("flappy")) {
 		flappybird_init(cfg);
+	}
+	if (addons_enabled("badapple")) {
+		badapple_ui_init(cfg);
 	}
 	// The three games in src/gui/games only keep the config here: each builds its
 	// page the first time it is opened, so a game nobody opens costs nothing at

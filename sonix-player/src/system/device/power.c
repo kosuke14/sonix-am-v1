@@ -17,6 +17,7 @@
 #include "src/gui/library/browser.h"
 #include "src/gui/settings/screensaver.h"
 #include "src/gui/video/videoplayer_ui.h"
+#include "src/gui/video/badapple_ui.h"
 #include "src/system/device/system.h"
 #include "src/system/core/panel.h"
 
@@ -1843,6 +1844,7 @@ void power_screen_off(void) {
 
 	// Release direct-fb video before the wake hook renders the screensaver.
 	videoplayer_ui_suspend();
+	badapple_ui_suspend();
 
 	// With the panel dark, draw what the next wake should open on straight
 	// into the framebuffer. Unblanking presents whatever the framebuffer
@@ -2099,6 +2101,9 @@ void power_screen_on(void) {
 	// screensaver is not holding the screen.
 	if (videoplayer_ui_is_suspended() && !screensaver_is_visible()) {
 		videoplayer_ui_resume();
+	}
+	if (badapple_ui_is_suspended() && !screensaver_is_visible()) {
+		badapple_ui_resume();
 	}
 
 	// Radio restoration can involve slow hardware work and does not belong

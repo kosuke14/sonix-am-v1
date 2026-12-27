@@ -176,6 +176,9 @@ void panel_touch_flush(void) {}
 void videoplayer_ui_suspend(void) {}
 void videoplayer_ui_resume(void) {}
 bool videoplayer_ui_is_suspended(void) { return false; }
+void badapple_ui_suspend(void) {}
+void badapple_ui_resume(void) {}
+bool badapple_ui_is_suspended(void) { return false; }
 void topbar_refresh_audio_outputs(void) {}
 const sysinfo_model_t *sysinfo_model(void) {
 	static const sysinfo_model_t model = {.tap_wake = false};

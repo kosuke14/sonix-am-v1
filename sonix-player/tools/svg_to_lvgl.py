@@ -421,6 +421,7 @@ ICONS = [
     ("pencil.svg", "tag_manager", 36),
     ("calculator.svg", "calculator", 32),
     ("notes.svg", "notes", 32),
+    ("badapple.svg", "badapple", 32),
     ("enter.svg", "enter", 34),
     ("year.svg", "year", 32),
     ("most-played.svg", "most_played", 32),
@@ -592,6 +593,7 @@ COLOR_ICONS = [
     # the pet no longer arrives as a bare white silhouette.
     ("tag-manager.png", "menu_tag_manager", SECTION_ICON_SIZE),
     ("pet.png", "menu_pet", SECTION_ICON_SIZE),
+    ("badapple.png", "menu_badapple", SECTION_ICON_SIZE),
 
     # The service badges in the player's top right corner, where the radio puts
     # its LIVE mark. They sit over the cover art, so these are the outlined

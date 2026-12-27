@@ -7,6 +7,7 @@
 #include "src/gui/audio/dacpage.h"
 #include "src/gui/board_profile.h"
 #include "src/gui/calculator/calculator.h"
+#include "src/gui/video/badapple_ui.h"
 #include "src/gui/ebook/ebookpage.h"
 #include "src/gui/flappybird/flappybird.h"
 #include "src/gui/games/dino.h"
@@ -105,6 +106,9 @@ static bool more_tokyo_icon(const char *label, const lv_image_dsc_t **icon, them
 	} else if (strcmp(label, "pet") == 0) {
 		*icon = &icon_pet;
 		*tone = THEME_SEMANTIC_PURPLE;
+	} else if (strcmp(label, "badapple") == 0) {
+		*icon = &icon_badapple;
+		*tone = THEME_SEMANTIC_RED;
 	} else {
 		return false;
 	}
@@ -194,6 +198,9 @@ static const grid_entry_t MORE_ENTRIES[] = {
 	{"2048", &icon_menu_game_2048, NULL, game2048_open},
 	{"snake", &icon_menu_game_snake, NULL, snake_open},
 	{"dino", &icon_menu_game_dino, NULL, dino_open},
+	// The packed shadow-art clip. An action like the games: it takes the panel
+	// and framebuffer for itself while it plays.
+	{"badapple", &icon_menu_badapple, NULL, badapple_open},
 	// Both of these are actions rather than screens for the file
 	// manager's reason: the calculator repaints its display from the sum
 	// it was left holding, and the notes shelf reads the card.
@@ -241,6 +248,7 @@ static const char *more_addon_of(const char *label) {
 	if (strcmp(label, "vault") == 0) return "vault";
 	if (strcmp(label, "tape_deck") == 0) return "tapedeck";
 	if (strcmp(label, "pet") == 0) return "pet";
+	if (strcmp(label, "badapple") == 0) return "badapple";
 	return NULL;
 }
 

@@ -26,7 +26,7 @@ the section heading on the Plugins page.
 | Music features | `mono`, `soundfield`, `spatial`, `crossfeed`, `channel_balance`, `volume_limit` | The filter in the audio chain and its row in Music settings. |
 | Music features | `lastfm`, `listenbrainz` | Scrobbling to that service. |
 | Tools | `calculator`, `notes`, `vault`, `tagmanager`, `tapedeck` | The tile on the More page. See the [Tape Deck guide](tape-deck.md) for input requirements and the [vault guide](vault.md) for its format and limits. |
-| Games | `gearboy`, `flappy`, `game2048`, `snake`, `dino`, `pet` | The tile on the More page. `gearboy` is only listed in builds with the Game Boy core. |
+| Games | `gearboy`, `flappy`, `game2048`, `snake`, `dino`, `pet`, `badapple` | The tile on the More page. `gearboy` is only listed in builds with the Game Boy core. |
 
 Not every feature is a module. Cover Flow's own layout switch, Audiobooks, the
 sleep timer and artwork are not gated. Modules that the fork does not ship are
@@ -78,8 +78,8 @@ Seeding happens once, at start-up, in `addons_seed()`:
 
 - **Fresh install** (no language chosen yet): the lean set applies. The DSP
   modules the player has always run (`eq`, `peq`, `mseb`, `mono`, `soundfield`,
-  `spatial`, `crossfeed`, `channel_balance`, `volume_limit`) and `subsonic`
-  start on.
+  `spatial`, `crossfeed`, `channel_balance`, `volume_limit`), `subsonic`,
+  `jellyfin`, `soundcloud`, `ytmusic` and `badapple` start on.
   Everything else starts off. The first-run hint is shown once.
 - **Existing device** (updated firmware): every module stays on, so nothing
   disappears after an update. No hint is shown.

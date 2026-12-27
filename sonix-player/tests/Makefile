@@ -53,6 +53,25 @@ $(BUILD)/test_tapepads: test_tapepads.c $(ROOT)/src/system/audio/tapepads.c $(RO
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DTAPE_MIX_LIMIT_SECONDS=2 -o $@ $(filter %.c,$^) $(LDFLAGS) \
 		-Wl,--wrap=time,--wrap=fsync,--wrap=write $(LDLIBS)
 
+.PHONY: badapple badapple-ui
+badapple: $(BUILD)/test_badapple
+	$(BUILD)/test_badapple ../../sonix-packer/assets/V1/usr/resource/sonix/badapple/badapple.bv
+
+$(BUILD)/test_badapple: test_badapple.c $(ROOT)/src/system/video/badapple_video.c \
+                       $(ROOT)/src/system/video/badapple_video.h $(ROOT)/src/system/image/tinfl.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_badapple.c $(ROOT)/src/system/video/badapple_video.c \
+		$(ROOT)/src/system/image/tinfl.c $(LDFLAGS) $(LDLIBS)
+
+badapple-ui: $(BUILD)/test_badapple_ui
+	$(BUILD)/test_badapple_ui
+
+$(BUILD)/test_badapple_ui: ui/test_badapple_ui.c $(ROOT)/src/gui/video/badapple_ui.c \
+                           $(ROOT)/src/gui/video/badapple_ui.h $(UI_LVGL_OBJ)
+	@mkdir -p $(BUILD)
+	$(CC) $(UI_CPPFLAGS) $(CFLAGS) -o $@ ui/test_badapple_ui.c $(ROOT)/src/gui/video/badapple_ui.c \
+		$(UI_LVGL_OBJ) $(LDFLAGS) $(LDLIBS)
+
 tools-ui: $(BUILD)/test_tools_pages
 	$(BUILD)/test_tools_pages ../../sonix-packer/assets/V1/usr/resource/sonix/language
 
