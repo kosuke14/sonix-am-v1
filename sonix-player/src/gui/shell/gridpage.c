@@ -438,11 +438,11 @@ bool gridpage_transition_back(lv_obj_t *current_screen, lv_obj_t *previous_scree
 		show_previous(user);
 		return true;
 	}
-	show_previous(user);
 
 	lv_obj_t *overlay = lv_image_create(lv_layer_top());
 	if (!overlay) {
 		lv_draw_buf_destroy(snapshot);
+		show_previous(user);
 		return true;
 	}
 	transition_overlay = overlay;
@@ -455,6 +455,12 @@ bool gridpage_transition_back(lv_obj_t *current_screen, lv_obj_t *previous_scree
 	lv_obj_add_event_cb(overlay, transition_swallow_cb, LV_EVENT_PRESSED, NULL);
 	lv_obj_add_event_cb(overlay, transition_swallow_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);
+	lv_obj_move_foreground(overlay);
+
+	// Put the overlay up before loading the previous page so the general page
+	// transition in switcher.c sees that this return has its own cross-fade and
+	// does not stack a second snapshot on top.
+	show_previous(user);
 	lv_obj_move_foreground(overlay);
 
 	lv_anim_t fade;

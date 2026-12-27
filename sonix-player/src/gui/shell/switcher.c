@@ -19,6 +19,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/topbar.h"
 #include "src/gui/nowplaying/trackmenu.h"
+#include "src/system/core/config.h"
 
 // Diameter of the round back button. Small enough to stay out of the way of
 // the artwork, big enough to still be a comfortable touch target.
@@ -174,6 +175,8 @@ bool switcher_history_contains(lv_obj_t *screen) {
 }
 
 static void load_screen(lv_obj_t *target_screen);
+static void load_screen_instant(lv_obj_t *target_screen);
+static bool page_transition_suppressed;
 
 // The mark is one of LVGL's four free per-object bits, so it costs nothing per
 // page and survives everything short of the body being deleted.
@@ -603,7 +606,7 @@ void switch_screen(lv_obj_t *target_screen) {
 		if (back_goes_to_player()) {
 			player_return_screen = NULL;
 			lv_obj_t *previous = history_pop();
-			load_screen(previous ? previous : main_menu_screen);
+			load_screen_instant(previous ? previous : main_menu_screen);
 		}
 		player_sheet_open(true);
 		return;
@@ -649,6 +652,74 @@ static bool page_has_no_chevron(lv_obj_t *screen) {
 		   (screen && screen == chevron_hidden_on);
 }
 
+// The general page transition: the page being left is kept as one snapshot on
+// the top layer while the destination loads underneath, then the snapshot fades
+// out with the same ease-in opacity cross-fade the back transition uses. Tile
+// transitions, swipe-back and the player sheet have motion of their own and
+// are left to it.
+#define PAGE_TRANSITION_MS 280
+
+static lv_obj_t *page_transition_overlay;
+static lv_draw_buf_t *page_transition_snapshot;
+
+static void page_transition_swallow_cb(lv_event_t *e) { (void)e; }
+
+static void page_transition_fade_exec_cb(void *var, int32_t value) {
+	lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
+}
+
+static void page_transition_clear(void) {
+	lv_obj_t *overlay = page_transition_overlay;
+	lv_draw_buf_t *snapshot = page_transition_snapshot;
+	page_transition_overlay = NULL;
+	page_transition_snapshot = NULL;
+	if (overlay) {
+		lv_anim_delete(overlay, page_transition_fade_exec_cb);
+		lv_obj_delete(overlay);
+	}
+	if (snapshot) {
+		lv_draw_buf_destroy(snapshot);
+	}
+}
+
+static void page_transition_done_cb(lv_anim_t *a) {
+	lv_obj_t *overlay = (lv_obj_t *)a->var;
+	if (overlay != page_transition_overlay) {
+		return;
+	}
+	lv_draw_buf_t *snapshot = page_transition_snapshot;
+	page_transition_overlay = NULL;
+	page_transition_snapshot = NULL;
+	lv_obj_delete(overlay);
+	if (snapshot) {
+		lv_draw_buf_destroy(snapshot);
+	}
+}
+
+static bool page_transition_allowed(void) {
+	if (!config_get_bool("ui", "animations", true)) {
+		return false;
+	}
+	if (gridpage_transition_active() || back_anim_running) {
+		return false;
+	}
+	// The player sheet slides over the page; a page cross-fade under or above
+	// it would fight that slide (and an overlay moved foreground could cover
+	// the sheet itself).
+	if (player_screen && lv_obj_get_parent(player_screen) == lv_layer_top() &&
+		!lv_obj_is_hidden(player_screen)) {
+		return false;
+	}
+	return true;
+}
+
+static void load_screen_instant(lv_obj_t *target_screen) {
+	bool previous = page_transition_suppressed;
+	page_transition_suppressed = true;
+	load_screen(target_screen);
+	page_transition_suppressed = previous;
+}
+
 static void load_screen(lv_obj_t *target_screen) {
 	// Every page keeps the status bar. The player is not a page -- it slides
 	// over the top of one -- so nothing here has to make room for it.
@@ -682,7 +753,49 @@ static void load_screen(lv_obj_t *target_screen) {
 	// instead of all of them at the moment of the change.
 	theme_notify_screen_shown(target_screen);
 
+	lv_obj_t *current_screen = lv_screen_active();
+	bool animate = current_screen && target_screen && current_screen != target_screen &&
+				   !page_transition_suppressed && page_transition_allowed();
+	page_transition_clear();
+	lv_draw_buf_t *snapshot = NULL;
+	lv_obj_t *overlay = NULL;
+	if (animate) {
+		snapshot = lv_snapshot_take(current_screen, LV_COLOR_FORMAT_RGB565);
+		if (snapshot) {
+			overlay = lv_image_create(lv_layer_top());
+			if (!overlay) {
+				lv_draw_buf_destroy(snapshot);
+				snapshot = NULL;
+			} else {
+				page_transition_overlay = overlay;
+				page_transition_snapshot = snapshot;
+				lv_image_set_src(overlay, snapshot);
+				lv_obj_set_pos(overlay, 0, 0);
+				lv_obj_set_ignore_layout(overlay, true);
+				lv_obj_set_scrollable(overlay, false);
+				lv_obj_set_clickable(overlay, true);
+				lv_obj_add_event_cb(overlay, page_transition_swallow_cb, LV_EVENT_PRESSED, NULL);
+				lv_obj_add_event_cb(overlay, page_transition_swallow_cb, LV_EVENT_CLICKED, NULL);
+				lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);
+				lv_obj_move_foreground(overlay);
+			}
+		}
+	}
+
 	lv_screen_load(target_screen);
+	if (!overlay || page_transition_overlay != overlay) {
+		return;
+	}
+
+	lv_anim_t fade;
+	lv_anim_init(&fade);
+	lv_anim_set_var(&fade, overlay);
+	lv_anim_set_exec_cb(&fade, page_transition_fade_exec_cb);
+	lv_anim_set_values(&fade, LV_OPA_COVER, LV_OPA_TRANSP);
+	lv_anim_set_duration(&fade, PAGE_TRANSITION_MS);
+	lv_anim_set_path_cb(&fade, lv_anim_path_ease_in);
+	lv_anim_set_completed_cb(&fade, page_transition_done_cb);
+	lv_anim_start(&fade);
 }
 
 // Pages that have something to say before they will let go of the chevron.
@@ -808,7 +921,7 @@ void back_btn_cb(lv_event_t *e) {
 	if (back_goes_to_player()) {
 		player_return_screen = NULL;
 		lv_obj_t *previous = history_pop();
-		load_screen(previous ? previous : main_menu_screen);
+		load_screen_instant(previous ? previous : main_menu_screen);
 		player_sheet_open(false);
 		return;
 	}

@@ -67,7 +67,8 @@ const theme_palette_t *theme(void) {
 }
 void theme_notify_screen_shown(lv_obj_t *screen) { (void)screen; }
 void theme_register_refresh(void (*fn)(void)) { (void)fn; }
-bool gridpage_transition_active(void) { return false; }
+static bool test_gridpage_active;
+bool gridpage_transition_active(void) { return test_gridpage_active; }
 bool gridpage_transition_back(lv_obj_t *current_screen, lv_obj_t *previous_screen,
                               void (*show_previous)(void *user), void *user) {
     (void)current_screen; (void)previous_screen; (void)show_previous; (void)user;
@@ -248,6 +249,40 @@ int main(void) {
 	lv_obj_scroll_to_y(plain_list, 2 * ROW_H, LV_ANIM_OFF);
 	switch_screen(plain);
 	assert(scroll_y(plain_list) == 2 * ROW_H);
+
+	// --- Ordinary page changes cross-fade the page being left over the new
+	// one with easing; the overlay lasts 280 ms and is cleaned up afterwards.
+	lv_tick_inc(400);
+	lv_timer_handler();
+	unsigned int top_children = lv_obj_get_child_count(lv_layer_top());
+	switch_screen(settings);
+	assert(lv_screen_active() == settings);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children + 1);
+	lv_obj_t *fade = lv_obj_get_child(lv_layer_top(), (int32_t)top_children);
+	assert(fade);
+	assert(lv_obj_get_style_opa(fade, LV_PART_MAIN) == LV_OPA_COVER);
+	lv_tick_inc(100);
+	lv_timer_handler();
+	lv_opa_t mid = lv_obj_get_style_opa(fade, LV_PART_MAIN);
+	assert(mid > LV_OPA_TRANSP && mid < LV_OPA_COVER);
+	lv_tick_inc(300);
+	lv_timer_handler();
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+
+	// The animation switch turns the cross-fade off for instant page changes.
+	config_set_bool("ui", "animations", false);
+	switch_screen(sub);
+	assert(lv_screen_active() == sub);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+	config_set_bool("ui", "animations", true);
+
+	// A tile transition already has its own motion; the general page
+	// cross-fade stays out of its way.
+	test_gridpage_active = true;
+	switch_screen(leaf);
+	assert(lv_screen_active() == leaf);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+	test_gridpage_active = false;
 
 	lv_deinit();
 	unlink(cfg_path);

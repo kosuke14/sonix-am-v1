@@ -67,9 +67,7 @@ static gui_config_t *config;
 static bool busy;
 static bool remember_checked; // the private file exists; the switch mirrors it
 static char pending_user[128], pending_pass[128]; // wiped once the outcome is in
-static bool resume_prompt_checked;
-static bool resume_pending;
-static void maybe_resume_prompt(void);
+static lv_obj_t *resume_button;
 
 // Offline Apple Music: with no Wi-Fi the page never waits on a network tab.
 // It scans the card's Apple Music downloads folder and offers those local
@@ -1277,8 +1275,8 @@ static void apply_state(result_t *result) {
 	settings_refresh();
 }
 
-// A short, UTF-8-safe title for the resume card. Long Apple titles are common
-// and the confirmation card is only 216 px wide on the V1.
+// A short, UTF-8-safe title for the resume button. Long Apple titles are
+// common and the button sits on the V1's narrow home column.
 static void amp_resume_title_text(const char *src, char *out, size_t size) {
 	if (!out || size == 0) {
 		return;
@@ -1303,12 +1301,21 @@ static void amp_resume_title_text(const char *src, char *out, size_t size) {
 	out[cut] = '\0';
 }
 
-static void amp_resume_play_cb(void *user) {
-	(void)user;
-	if (!resume_pending) {
+static bool amp_track_currently_loaded(void) {
+	char current[512] = "";
+	audio_get_current_file(current, sizeof(current));
+	return current[0] && ampstream_owns(current);
+}
+
+static void amp_resume_button_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active() || player_sheet_drag_active() || !resume_button) {
 		return;
 	}
-	resume_pending = false;
+	lv_obj_t *button = resume_button;
+	resume_button = NULL;
+	lv_obj_set_hidden(button, true);
+
 	ampstream_resume_t resume;
 	memset(&resume, 0, sizeof(resume));
 	if (!ampstream_resume_read(&resume)) {
@@ -1355,38 +1362,6 @@ static void amp_resume_play_cb(void *user) {
 	free(pointers);
 	free(paths);
 	ampstream_resume_free(&resume);
-}
-
-static void amp_resume_cancel_cb(void *user) {
-	(void)user;
-	resume_pending = false;
-	ampstream_resume_clear();
-}
-
-// Shown once per boot when the player was shut down or rebooted while an Apple
-// Music track was playing or paused. Entering the Apple Music app is the point
-// where the listener expects the music app to offer its own place back; other
-// apps and the generic boot restore are left alone.
-static void maybe_resume_prompt(void) {
-	if (resume_prompt_checked || !session_signed_in) {
-		return;
-	}
-	resume_prompt_checked = true;
-	ampapi_song_t song;
-	double pos = 0.0, duration = 0.0;
-	if (!ampstream_resume_peek(&song, &pos, &duration) || pos < 1.0) {
-		return;
-	}
-	resume_pending = true;
-	char title[72];
-	amp_resume_title_text(song.title[0] ? song.title : song.artist, title, sizeof(title));
-	int secs = (int)(pos + 0.5);
-	char clock[16];
-	snprintf(clock, sizeof(clock), "%d:%02d", secs / 60, secs % 60);
-	char message[256];
-	snprintf(message, sizeof(message), tr("amp_resume_note"), title, clock);
-	confirm_show_with_cancel("amp_resume_title", message, "amp_resume_continue", amp_resume_play_cb,
-							 NULL, NULL, amp_resume_cancel_cb, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -5157,20 +5132,100 @@ static void build_offline_tab(void) {
 	lv_obj_update_layout(main_content);
 }
 
+// The saved Apple Music session is offered as a button at the top of Home
+// rather than a one-shot modal. It stays available if the first tap is missed
+// or the page is rebuilt, and disappears once playback is restored (or after
+// the user starts another track, which replaces the saved snapshot).
+static void build_resume_button(void) {
+	if (!main_content || !session_signed_in || amp_track_currently_loaded()) {
+		return;
+	}
+	ampapi_song_t song;
+	double pos = 0.0, duration = 0.0;
+	if (!ampstream_resume_peek(&song, &pos, &duration) || pos < 1.0) {
+		return;
+	}
+	bool compact = bp_is_tempotec_v1();
+	lv_obj_t *btn = lv_btn_create(main_content);
+	lv_obj_set_width(btn, lv_pct(100));
+	lv_obj_set_height(btn, LV_SIZE_CONTENT);
+	lv_obj_set_style_min_height(btn, compact ? 48 : 64, 0);
+	lv_obj_add_style(btn, &theme_style_accent_bg, 0);
+	lv_obj_set_style_radius(btn, 12, 0);
+	lv_obj_set_style_border_width(btn, 0, 0);
+	lv_obj_set_style_shadow_width(btn, 0, 0);
+	lv_obj_set_style_pad_hor(btn, compact ? 10 : 14, 0);
+	lv_obj_set_style_pad_ver(btn, compact ? 6 : 8, 0);
+	lv_obj_set_style_pad_column(btn, compact ? 8 : 12, 0);
+	lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_scrollable(btn, false);
+	lv_obj_set_event_bubble(btn, true);
+	lv_obj_add_event_cb(btn, amp_resume_button_cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+	lv_obj_t *ic = lv_image_create(btn);
+	icon_box(ic, &icon_circle_play, compact ? 22 : 26);
+	lv_obj_set_style_image_recolor(ic, theme_on_accent(), 0);
+	lv_obj_set_style_image_recolor_opa(ic, LV_OPA_COVER, 0);
+	lv_obj_set_clickable(ic, false);
+	lv_obj_set_event_bubble(ic, true);
+
+	lv_obj_t *col = lv_obj_create(btn);
+	lv_obj_remove_style_all(col);
+	lv_obj_set_flex_grow(col, 1);
+	lv_obj_set_width(col, 0);
+	lv_obj_set_height(col, LV_SIZE_CONTENT);
+	lv_obj_set_style_pad_row(col, 1, 0);
+	lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_clickable(col, false);
+	lv_obj_set_event_bubble(col, true);
+
+	lv_obj_t *label = lv_label_create(col);
+	lv_label_set_text(label, tr("amp_resume_continue"));
+	lv_obj_set_width(label, lv_pct(100));
+	lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+	lv_obj_set_style_text_font(label, &font_ui_18, 0);
+	lv_obj_set_style_text_color(label, theme_on_accent(), 0);
+
+	lv_obj_t *sub = lv_label_create(col);
+	char title[72];
+	amp_resume_title_text(song.title[0] ? song.title : song.artist, title, sizeof(title));
+	int secs = (int)(pos + 0.5);
+	char clock[16];
+	snprintf(clock, sizeof(clock), "%d:%02d", secs / 60, secs % 60);
+	char detail[128];
+	snprintf(detail, sizeof(detail), "%s  ·  %s", title, clock);
+	lv_label_set_text(sub, detail);
+	lv_obj_set_width(sub, lv_pct(100));
+	lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+	lv_obj_set_style_text_font(sub, &font_ui_14, 0);
+	lv_obj_set_style_text_color(sub, theme_on_accent(), 0);
+	lv_obj_set_style_text_opa(sub, LV_OPA_80, 0);
+
+	resume_button = btn;
+}
+
 static void main_rebuild(void) {
 	if (!main_content) {
 		return;
 	}
+	resume_button = NULL;
 	art_forget_rows();
 	art_view_obj = main_content;
 	lv_obj_clean(main_content);
 	lv_obj_scroll_to_y(main_content, 0, LV_ANIM_OFF);
 	if (session_signed_in && !amp_wifi_online()) {
+		if (active_tab == AMP_TAB_HOME) {
+			build_resume_button();
+		}
 		build_offline_tab();
 		return;
 	}
 	switch (active_tab) {
 		case AMP_TAB_HOME:
+			build_resume_button();
+			build_shelf_page(active_tab);
+			break;
 		case AMP_TAB_NEW:
 		case AMP_TAB_RADIO:
 			build_shelf_page(active_tab);
@@ -5204,7 +5259,6 @@ static void amp_screen_loaded_cb(lv_event_t *e) {
 	update_main_ui();
 	if (session_signed_in) {
 		select_tab(active_tab);
-		maybe_resume_prompt();
 	}
 }
 
@@ -5932,15 +5986,12 @@ static void poll_cb(lv_timer_t *timer) {
 				}
 				update_main_ui();
 				select_tab(active_tab);
-				maybe_resume_prompt();
 			} else if (logout_ok) {
 				clear_tab_caches();
 				station_playback_begin(false);
 				active_tab = AMP_TAB_HOME;
 				recent_searches_clear();
 				ampstream_resume_clear();
-				resume_prompt_checked = false;
-				resume_pending = false;
 				if (lv_screen_active() != amp_screen) {
 					switch_screen_return_to(amp_screen);
 				}

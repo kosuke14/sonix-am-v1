@@ -93,6 +93,11 @@ static void swipe_up(lv_indev_t *indev, int x, int y_from, int y_to) {
 	read_at(indev, x, y_to, LV_INDEV_STATE_RELEASED);
 }
 
+static void settle_page_transition(void) {
+	lv_tick_inc(400);
+	lv_timer_handler();
+}
+
 // Dialog frost is a no-op here: these suites substitute the theme engine.
 void theme_glass_dialog(lv_obj_t *obj) { (void)obj; }
 
@@ -124,6 +129,7 @@ int main(void) {
 	assert(gestures_swipe_up_home());
 	switch_screen(subpage);
 	assert(lv_screen_active() == subpage);
+	settle_page_transition();
 	swipe_up(indev, 120, 220, 100);
 	assert(lv_screen_active() == main_menu_screen);
 
@@ -133,6 +139,7 @@ int main(void) {
 	assert(!config_get_bool("ui", "swipe_up_home", true));
 	switch_screen(subpage);
 	assert(lv_screen_active() == subpage);
+	settle_page_transition();
 	swipe_up(indev, 120, 220, 100);
 	assert(lv_screen_active() == subpage);
 
@@ -156,6 +163,7 @@ int main(void) {
 	gestures_set_stock(true);
 	switch_screen(subpage);
 	assert(lv_screen_active() == subpage);
+	settle_page_transition();
 	swipe_up(indev, 120, 300, 180);
 	assert(lv_screen_active() == subpage);
 	swipe_up(indev, 120, 220, 100);

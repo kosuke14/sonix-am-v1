@@ -123,6 +123,10 @@ another signed-in device and does not appear in the account's play history.
 - **Lyrics** — synced and unsynced words come from Apple Music's own catalog
   endpoint as TTML, rendered on the lyrics overlay. Apple Music tracks do not
   query LRCLIB.
+- **Resume playback** — if Apple Music was closed with a track loaded, Home
+  shows a **Resume playback** button at the top with the saved track and
+  position. Tapping it restores the queue, playback mode, station and Autoplay
+  state from the same position; the button disappears once restored.
 
 ## Sound quality and Dolby Atmos
 

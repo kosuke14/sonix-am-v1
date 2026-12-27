@@ -905,6 +905,20 @@ static lv_obj_t *find_label_with_text(lv_obj_t *root, const char *text) {
 	return NULL;
 }
 
+static lv_obj_t *find_label_containing(lv_obj_t *root, const char *part) {
+	if (lv_obj_check_type(root, &lv_label_class) && strstr(lv_label_get_text(root), part)) {
+		return root;
+	}
+	uint32_t n = lv_obj_get_child_count(root);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *hit = find_label_containing(lv_obj_get_child(root, i), part);
+		if (hit) {
+			return hit;
+		}
+	}
+	return NULL;
+}
+
 static lv_obj_t *child_of_type(lv_obj_t *obj, const lv_obj_class_t *type) {
 	uint32_t n = lv_obj_get_child_count(obj);
 	for (uint32_t i = 0; i < n; i++) {
@@ -1207,12 +1221,19 @@ static void test_amp_resume_prompt(void) {
 	test_autoplay_restore_calls = 0;
 	memset(&test_autoplay_restored, 0, sizeof(test_autoplay_restored));
 	load_main_again();
-	assert(confirm_up);
-	assert(strcmp(last_confirm_title, tr("amp_resume_title")) == 0);
-	assert(strstr(last_confirm_message, "Resume Song") != NULL);
-	assert(strstr(last_confirm_message, "1:23") != NULL);
-	assert(last_confirm_ok != NULL);
-	last_confirm_ok(last_confirm_user);
+	// The saved session is a button at the top of Home, not a modal prompt.
+	assert(!confirm_up);
+	lv_obj_t *resume_btn = button_with_label(lv_screen_active(), tr("amp_resume_continue"));
+	assert(resume_btn);
+	lv_obj_t *resume_detail = find_label_containing(resume_btn, "Resume Song");
+	assert(resume_detail);
+	assert(strstr(lv_label_get_text(resume_detail), "1:23") != NULL);
+	press_short(resume_btn);
+	assert(!confirm_up);
+	char after_resume_labels[128][128];
+	int after_resume_count = 0;
+	collect_labels(lv_screen_active(), after_resume_labels, 128, &after_resume_count);
+	assert(!has_text(after_resume_labels, after_resume_count, tr("amp_resume_continue")));
 	assert(test_play_restored_calls == 1);
 	assert(test_play_restored_count == 2);
 	assert(test_play_restored_selected == 1);
@@ -1232,7 +1253,7 @@ static void test_amp_resume_prompt(void) {
 	test_amp_queue_ok = false;
 	test_signed_in = false;
 	confirm_up = false;
-	printf("PASS Apple Music resume prompt restores position, queue, mode and Autoplay state\n");
+	printf("PASS Apple Music home resume button restores position, queue, mode and Autoplay state\n");
 }
 
 static void test_signed_in_tabs(void) {
