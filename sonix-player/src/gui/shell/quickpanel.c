@@ -27,6 +27,7 @@
 #include "src/gui/wireless/sonixlink.h"
 #include "src/gui/wireless/wifitransfer.h"
 #include "src/gui/shell/theme.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/shell/glassbg.h"
 #include "src/gui/shell/glasswallpaper.h"
 #include "src/system/playback/audiobook.h"
@@ -2420,6 +2421,7 @@ static void edit_set(bool on) {
 		if (on) {
 			lv_obj_update_layout(controls_card);
 			edit_overlay = lv_obj_create(controls_card);
+			ripple_ignore(edit_overlay);
 			lv_obj_set_ignore_layout(edit_overlay, true);
 			lv_obj_set_pos(edit_overlay, lv_obj_get_x(pages_view), lv_obj_get_y(pages_view));
 			lv_obj_set_size(edit_overlay, lv_obj_get_width(pages_view), lv_obj_get_height(pages_view));
@@ -3456,6 +3458,7 @@ static lv_obj_t *make_flat_button(lv_obj_t *parent, int size, lv_event_cb_t cb) 
 // together they fill the screen instead of floating in the middle of it.
 static lv_obj_t *make_card(lv_obj_t *parent, int width, int height, int top_y) {
 	lv_obj_t *card = lv_obj_create(parent);
+	ripple_ignore(card);
 	lv_obj_set_ignore_layout(card, true);
 	lv_obj_set_size(card, width, height);
 	lv_obj_align(card, LV_ALIGN_TOP_MID, 0, top_y);
@@ -3500,6 +3503,7 @@ static void level_layout(void) {
 // touch target rather than a thin 10 px rail that needs a precise finger.
 static lv_obj_t *make_level_row(lv_obj_t **icon_out, lv_obj_t **slider_out) {
 	lv_obj_t *row = lv_obj_create(controls_card);
+	ripple_ignore(row);
 	lv_obj_set_size(row, lv_pct(100), level_row_h);
 	lv_obj_set_style_bg_opa(row, 0, 0);
 	lv_obj_set_style_border_width(row, 0, 0);
@@ -3609,6 +3613,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	panel_pad_bottom = qp_compact ? 4 : PANEL_PAD_BOTTOM;
 
 	veil = lv_obj_create(lv_layer_top());
+	ripple_ignore(veil);
 	lv_obj_set_size(veil, lv_pct(100), lv_pct(100));
 	lv_obj_set_pos(veil, 0, 0);
 	lv_obj_set_style_bg_opa(veil, LV_OPA_TRANSP, 0); // see anim_y_cb: it is a tap target, not a dimmer
@@ -3623,6 +3628,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	// screen away from the edge it is pulled from: below the bottom in the stock
 	// arrangement, above the top in the classic one.
 	panel = lv_obj_create(veil);
+	ripple_ignore(panel);
 	lv_obj_set_size(panel, cfg->screen_width, panel_h);
 	lv_obj_set_pos(panel, 0, parked_y());
 	lv_obj_add_style(panel, &theme_style_screen, 0);
@@ -3703,6 +3709,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	// line of four sits midway between the top of the card and the slider.
 	page_w = card_w - 2 * card_padding;
 	pages_view = lv_obj_create(controls_card);
+	ripple_ignore(pages_view);
 	lv_obj_set_size(pages_view, page_w, row_h);
 	lv_obj_set_style_bg_opa(pages_view, 0, 0);
 	lv_obj_set_style_border_width(pages_view, 0, 0);
@@ -3722,6 +3729,7 @@ void quickpanel_init(gui_config_t *cfg) {
 
 	for (int i = 0; i < QP_PAGE_COUNT; i++) {
 		lv_obj_t *page = lv_obj_create(pages_view);
+		ripple_ignore(page);
 		page_row[i] = page;
 		lv_obj_set_size(page, page_w, row_h);
 		lv_obj_set_style_bg_opa(page, 0, 0);

@@ -16,6 +16,7 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/quickpanel.h"
 #include "src/gui/shell/theme.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/shell/statusbarstyle.h"
 #include "src/gui/shell/volumereadout.h"
 #include "src/system/remote/airplay.h"
@@ -1247,6 +1248,7 @@ void topbar_init(gui_config_t *cfg) {
 
 	// The bar lives on the top layer so it stays above every screen.
 	top_bar = lv_obj_create(lv_layer_top());
+	ripple_ignore(top_bar);
 	lv_obj_set_size(top_bar, cfg->screen_width, cfg->top_bar_height);
 	lv_obj_align(top_bar, LV_ALIGN_TOP_MID, 0, 0);
 	lv_obj_add_style(top_bar, &theme_style_panel, 0);

@@ -35,6 +35,7 @@
 #include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/shell/gestures.h"
 #include "src/gui/shell/quickpanel.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/shell/scrolltext.h"
 #include "src/gui/streaming/amppage.h"
 #include "src/gui/nowplaying/trackmenu.h"
@@ -3254,6 +3255,7 @@ static void lyrics_size_load(void) {
 static void lyrics_build(void) {
 	lyrics_size_load();
 	lyrics_pane = lv_obj_create(player_screen);
+	ripple_ignore(lyrics_pane);
 	lv_obj_remove_style_all(lyrics_pane);
 	lv_obj_set_ignore_layout(lyrics_pane, true);
 	lv_obj_set_scrollable(lyrics_pane, false);
@@ -3267,6 +3269,7 @@ static void lyrics_build(void) {
 	lv_obj_set_hidden(lyrics_overlay_bg, true);
 
 	lyrics_view = lv_obj_create(lyrics_pane);
+	ripple_ignore(lyrics_view);
 	lv_obj_remove_style_all(lyrics_view);
 	lv_obj_set_ignore_layout(lyrics_view, true);
 	lv_obj_set_flex_flow(lyrics_view, LV_FLEX_FLOW_COLUMN);
@@ -3295,6 +3298,7 @@ static void lyrics_build(void) {
 	// above the sleeve. Copies of the two in the row below, which keeps its
 	// place so the controls do not move.
 	lyrics_head = lv_obj_create(player_screen);
+	ripple_ignore(lyrics_head);
 	lv_obj_remove_style_all(lyrics_head);
 	lv_obj_set_ignore_layout(lyrics_head, true);
 	lv_obj_set_scrollable(lyrics_head, false);
@@ -3302,6 +3306,7 @@ static void lyrics_build(void) {
 	lv_obj_set_hidden(lyrics_head, true);
 
 	lv_obj_t *col = lv_obj_create(lyrics_head);
+	ripple_ignore(col);
 	lv_obj_remove_style_all(col);
 	lv_obj_set_size(col, cover_box_w - 2 * STUDIO_INFO_MARGIN - 2 * STUDIO_HEAD_SIDE_ROOM, LV_SIZE_CONTENT);
 	lv_obj_align(col, LV_ALIGN_CENTER, 0, 0);
@@ -8393,6 +8398,9 @@ void player_sheet_attach_drag(lv_obj_t *obj, bool opening) {
 		return;
 	}
 
+	// This surface drags the player sheet instead of being a button; its own
+	// controls still ripple.
+	ripple_ignore(obj);
 	lv_obj_set_clickable(obj, true);
 	lv_obj_add_event_cb(obj, sheet_drag_cb, LV_EVENT_PRESSED, (void *)(uintptr_t)opening);
 	lv_obj_add_event_cb(obj, sheet_drag_cb, LV_EVENT_PRESSING, (void *)(uintptr_t)opening);
@@ -9181,6 +9189,7 @@ void player_init(gui_config_t *cfg) {
 	// flipped and blurred (set per track in refresh_cover); the panel colour is
 	// what shows through when there is no artwork.
 	player_menu = lv_obj_create(player_screen);
+	ripple_ignore(player_menu);
 	lv_obj_set_size(player_menu, cfg->screen_width, menu_height);
 	lv_obj_align(player_menu, LV_ALIGN_BOTTOM_MID, 0, 0);
 	lv_obj_add_style(player_menu, &theme_style_panel, 0);
@@ -9215,6 +9224,7 @@ void player_init(gui_config_t *cfg) {
 
 	// Track info: the text on the left, the star and the format on the right.
 	lv_obj_t *song_info = lv_obj_create(player_menu);
+	ripple_ignore(song_info);
 	song_info_obj = song_info;
 	lv_obj_set_size(song_info, lv_pct(100), LV_SIZE_CONTENT);
 	lv_obj_set_style_bg_opa(song_info, 0, 0);
@@ -9237,6 +9247,7 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_add_event_cb(song_info, song_info_layout_cb, LV_EVENT_LAYOUT_CHANGED, NULL);
 
 	lv_obj_t *song_text = lv_obj_create(song_info);
+	ripple_ignore(song_text);
 	song_text_obj = song_text;
 	lv_obj_set_height(song_text, LV_SIZE_CONTENT);
 	lv_obj_set_flex_grow(song_text, 1);
@@ -9270,6 +9281,7 @@ void player_init(gui_config_t *cfg) {
 
 	// Right side: the favourite star over the stream format.
 	lv_obj_t *song_side = lv_obj_create(song_info);
+	ripple_ignore(song_side);
 	song_side_obj = song_side;
 	lv_obj_set_size(song_side, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
 	lv_obj_set_style_bg_opa(song_side, 0, 0);
@@ -9315,6 +9327,7 @@ void player_init(gui_config_t *cfg) {
 	// waveform is one job and reading a drag is another, and the slider
 	// already knows how to do the second.
 	wave_box = lv_obj_create(player_menu);
+	ripple_ignore(wave_box);
 	lv_obj_remove_style_all(wave_box);
 	wave_h = compact ? COMPACT_WAVE_HEIGHT : WAVE_HEIGHT;
 	lv_obj_set_size(wave_box, lv_pct(100), wave_h);
@@ -9434,6 +9447,7 @@ void player_init(gui_config_t *cfg) {
 	power_slow_in_standby(sleep_timer, 5000);
 
 	lv_obj_t *below_slider_group = lv_obj_create(player_menu);
+	ripple_ignore(below_slider_group);
 	below_slider_obj = below_slider_group;
 	lv_obj_set_size(below_slider_group, compact_progress_width > 0 ? compact_progress_width : lv_pct(100),
 				 LV_SIZE_CONTENT);
@@ -9470,6 +9484,7 @@ void player_init(gui_config_t *cfg) {
 	// Transport: prev, play/pause, next -- with the repeat toggle parked on
 	// the left, out of the way of the transport controls.
 	lv_obj_t *player_controls_buttons = lv_obj_create(player_menu);
+	ripple_ignore(player_controls_buttons);
 	controls_row = player_controls_buttons;
 	int controls_width = (int)cfg->screen_width - 2 * deck_side;
 	lv_obj_set_size(player_controls_buttons, compact ? controls_width : lv_pct(100), LV_SIZE_CONTENT);
@@ -9950,6 +9965,7 @@ void player_init(gui_config_t *cfg) {
 	// Last, so it is above the artwork: an invisible strip exactly where the
 	// status bar would be, owning the pull-down that brings the sheet in.
 	lv_obj_t *top_edge = lv_obj_create(player_screen);
+	ripple_ignore(top_edge);
 	lv_obj_remove_style_all(top_edge);
 	// With the status bar hidden, this strip is the only place to start the
 	// pull. Extend it below the glass edge area so a case lip does not make the

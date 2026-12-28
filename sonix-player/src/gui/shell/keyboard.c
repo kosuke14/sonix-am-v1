@@ -1,6 +1,7 @@
 #include "keyboard.h"
 
 #include "src/gui/shell/popover.h"
+#include "src/gui/shell/ripple.h"
 #include "src/system/input/kblayout.h"
 
 #include <stdint.h>
@@ -908,6 +909,8 @@ static void kb_variants_cb(lv_event_t *e) {
 
 static lv_obj_t *kb_make_row(lv_obj_t *parent, int height) {
 	lv_obj_t *row = lv_obj_create(parent);
+	// The row is layout ground between the keys, not a key itself.
+	ripple_ignore(row);
 	lv_obj_set_size(row, lv_pct(100), height);
 	lv_obj_set_style_bg_opa(row, 0, 0);
 	lv_obj_set_style_border_width(row, 0, 0);
@@ -1165,6 +1168,7 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	bool flat = kb_is_flat();
 
 	kb->tray = lv_obj_create(parent);
+	ripple_ignore(kb->tray);
 	lv_obj_set_size(kb->tray, width, height);
 	lv_obj_align(kb->tray, LV_ALIGN_BOTTOM_MID, 0, 0);
 	lv_obj_set_style_bg_color(kb->tray, kb_tray_color(flat), 0);
@@ -1189,6 +1193,7 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	// visible (keyboard_refresh_type), and every keyboard in the player
 	// switches together when the setting changes.
 	kb->qwerty = lv_obj_create(kb->tray);
+	ripple_ignore(kb->qwerty);
 	lv_obj_set_size(kb->qwerty, lv_pct(100), lv_pct(100));
 	lv_obj_set_style_bg_opa(kb->qwerty, 0, 0);
 	lv_obj_set_style_border_width(kb->qwerty, 0, 0);
@@ -1258,6 +1263,7 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	// delete, accept. In number mode the digit is the first step of its key's
 	// cycle; in letter mode punctuation lives on the 1.
 	kb->t9 = lv_obj_create(kb->tray);
+	ripple_ignore(kb->t9);
 	lv_obj_set_size(kb->t9, lv_pct(100), lv_pct(100));
 	lv_obj_set_style_bg_opa(kb->t9, 0, 0);
 	lv_obj_set_style_border_width(kb->t9, 0, 0);

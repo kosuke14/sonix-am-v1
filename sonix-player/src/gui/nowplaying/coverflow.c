@@ -16,6 +16,7 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/switcher.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/topbar.h"
 #include "src/system/core/config.h"
@@ -2169,6 +2170,7 @@ void coverflow_init(gui_config_t *cfg) {
 	back_card_radius = bp_pick(12, CF_BACK_RADIUS);
 
 	sheet = lv_obj_create(lv_layer_top());
+	ripple_ignore(sheet);
 	lv_obj_remove_style_all(sheet);
 	lv_obj_add_style(sheet, &theme_style_screen, 0);
 	lv_obj_set_size(sheet, cfg->screen_width, cfg->screen_height);
@@ -2189,6 +2191,7 @@ void coverflow_init(gui_config_t *cfg) {
 	// one -- and apply_scheme() puts it there.
 	grip_h = bp_pick(CF_BAR_HIT_H, 44);
 	bar_hit = lv_obj_create(sheet);
+	ripple_ignore(bar_hit);
 	lv_obj_remove_style_all(bar_hit);
 	lv_obj_set_size(bar_hit, CF_BAR_HIT_W, grip_h);
 	lv_obj_align(bar_hit, LV_ALIGN_BOTTOM_MID, 0, -CF_BAR_INSET);
@@ -2217,6 +2220,7 @@ void coverflow_init(gui_config_t *cfg) {
 	int bottom = bp_pick(60, 74); // room for the album name below the crate
 	int height = cfg->screen_height - top - bottom;
 	viewport = lv_obj_create(sheet);
+	ripple_ignore(viewport);
 	lv_obj_remove_style_all(viewport);
 	lv_obj_set_size(viewport, cfg->screen_width, height);
 	lv_obj_set_pos(viewport, 0, top);
@@ -2304,6 +2308,7 @@ void coverflow_init(gui_config_t *cfg) {
 	// The back of the record. Built once and kept hidden: it is the same card
 	// every time, only its contents change.
 	back_veil = lv_obj_create(sheet);
+	ripple_ignore(back_veil);
 	lv_obj_remove_style_all(back_veil);
 	lv_obj_set_size(back_veil, lv_pct(100), lv_pct(100));
 	lv_obj_set_style_bg_color(back_veil, lv_color_black(), 0);
@@ -2314,6 +2319,7 @@ void coverflow_init(gui_config_t *cfg) {
 	lv_obj_add_event_cb(back_veil, back_veil_clicked_cb, LV_EVENT_CLICKED, NULL);
 
 	back_card = lv_obj_create(back_veil);
+	ripple_ignore(back_card);
 	lv_obj_add_style(back_card, &theme_style_card, 0);
 	lv_obj_set_size(back_card, back_card_width, back_card_min_height);
 	lv_obj_set_style_radius(back_card, back_card_radius, 0);

@@ -13,6 +13,7 @@
 #include "src/gui/library/libraryscan.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/gestures.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/shell/gridpage.h"
 #include "src/gui/library/music.h"
 #include "src/gui/nowplaying/player.h"
@@ -592,6 +593,9 @@ void switcher_attach_back_gesture(lv_obj_t *obj) {
 	if (!obj) {
 		return;
 	}
+	// The page surface itself is swipe-back gesture ground; rows and buttons
+	// on it still get a ripple of their own.
+	ripple_ignore(obj);
 	lv_obj_set_clickable(obj, true);
 	lv_obj_add_event_cb(obj, back_drag_cb, LV_EVENT_PRESSED, NULL);
 	lv_obj_add_event_cb(obj, back_drag_cb, LV_EVENT_PRESSING, NULL);
@@ -878,6 +882,7 @@ static void load_screen_mode(lv_obj_t *target_screen, int direction) {
 				lv_obj_set_ignore_layout(overlay, true);
 				lv_obj_set_scrollable(overlay, false);
 				lv_obj_set_clickable(overlay, true);
+				ripple_ignore(overlay);
 				lv_obj_add_event_cb(overlay, page_transition_swallow_cb, LV_EVENT_PRESSED, NULL);
 				lv_obj_add_event_cb(overlay, page_transition_swallow_cb, LV_EVENT_CLICKED, NULL);
 				lv_obj_set_style_opa(overlay, LV_OPA_COVER, 0);

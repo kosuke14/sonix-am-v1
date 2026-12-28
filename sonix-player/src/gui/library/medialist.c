@@ -31,6 +31,7 @@
 #include "src/system/playback/playlist.h"
 #include "src/system/device/power.h"
 #include "src/gui/shell/switcher.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/confirm.h"
 #include "src/gui/shell/toast.h"
@@ -3666,6 +3667,7 @@ static void play_menu_build(panel_t *p) {
 	}
 
 	p->play_menu = lv_obj_create(p->screen);
+	ripple_ignore(p->play_menu);
 	lv_obj_remove_style_all(p->play_menu);
 	lv_obj_set_size(p->play_menu, lv_pct(100), lv_pct(100));
 	lv_obj_set_style_bg_color(p->play_menu, lv_color_black(), 0);

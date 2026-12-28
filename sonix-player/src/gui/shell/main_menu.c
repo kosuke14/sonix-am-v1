@@ -21,6 +21,7 @@
 #include "src/gui/shell/morepage.h"
 #include "src/gui/settings/settings.h"
 #include "src/gui/shell/switcher.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/streaming/streaming.h"
 #include "src/system/streaming/podcast.h"
@@ -531,6 +532,7 @@ void main_menu_init(gui_config_t *cfg) {
 	};
 
 	menu_grid = gridpage_build(main_menu_screen, cfg, entries, (int)(sizeof(entries) / sizeof(entries[0])), 2, 3, false);
+	ripple_ignore(menu_grid);
 	// Cover Flow, in the classic arrangement: pull up from the bottom edge, just
 	// as the music grid used to, without entering Music first. With the stock
 	// arrangement chosen the handler stands down by itself (see gestures.h), so
