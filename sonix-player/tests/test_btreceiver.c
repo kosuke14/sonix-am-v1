@@ -49,7 +49,9 @@ static uint32_t play_at_ms;     /* the sender says "playing" from this moment */
 static uint32_t ended_at_ms;    /* the last read, for the cases that time a session */
 
 snd_pcm_sframes_t snd_pcm_readi(snd_pcm_t *p, void *buf, snd_pcm_uframes_t frames) {
-	assert(p == &fake_pcm && frames == CHUNK_FRAMES);
+	// Never more than one chunk is asked for, and never more than the ring has
+	// room for: both are the receiver's own promises to the phone.
+	assert(p == &fake_pcm && frames > 0 && frames <= CHUNK_FRAMES);
 	reads++;
 	ended_at_ms = now_ms();
 	if (play_at_ms && now_ms() >= play_at_ms) fake_playing = true;
@@ -64,7 +66,7 @@ snd_pcm_sframes_t snd_pcm_readi(snd_pcm_t *p, void *buf, snd_pcm_uframes_t frame
 		fake_info.rate = 44100;
 		fake_serial++;
 	}
-	usleep(2000); /* keep the loop from spinning a core for the whole watch */
+	usleep(500); /* keep the loop from spinning a core for the whole watch */
 	if (requested_format == SND_PCM_FORMAT_S32_LE) {
 		int32_t sample[4] = {0x12345600, (int32_t)0x80000000u, 0, 0x7fffff00};
 		memcpy(buf, sample, sizeof(sample));
@@ -78,6 +80,8 @@ snd_pcm_sframes_t snd_pcm_readi(snd_pcm_t *p, void *buf, snd_pcm_uframes_t frame
 static long cfg_capture = -1, cfg_output = -1, cfg_aptx_capture = -1, cfg_aptx_output = -1;
 long config_get_int(const char *section, const char *key, long fallback) {
 	(void)section;
+	if (strcmp(key, "receiver_jitter_ms") == 0) return 20;
+	if (strcmp(key, "receiver_ring_ms") == 0) return 60;
 	if (!strcmp(key, "receiver_capture_ms") && cfg_capture >= 0) return cfg_capture;
 	if (!strcmp(key, "receiver_output_ms") && cfg_output >= 0) return cfg_output;
 	if (!strcmp(key, "receiver_aptx_capture_ms") && cfg_aptx_capture >= 0) return cfg_aptx_capture;
@@ -110,9 +114,25 @@ bool audio_external_begin_latency(int rate, int ch, int bits, int latency) {
 	if (refuse_32bit && bits == 32) return false;
 	output_bits = bits; return true;
 }
+static int written_frames;
+static int64_t written_samples;
 int audio_external_write(const void *data, int frames) {
-	assert(frames == 2 && (output_bits == 32 || output_bits == 16));
-	memcpy(written, data, output_bits == 32 ? sizeof(written) : 2 * sizeof(int16_t) * 2); writes++;
+	assert(frames > 0 && (output_bits == 32 || output_bits == 16));
+	if (written_frames < 4) {
+		if (output_bits == 32) {
+			const int32_t *samples = data;
+			for (int i = 0; i < frames * 2 && written_frames < 4; i++) {
+				written[written_frames++] = samples[i];
+			}
+		} else {
+			const int16_t *samples = data;
+			for (int i = 0; i < frames * 2 && written_frames < 4; i++) {
+				written[written_frames++] = (int32_t)((uint32_t)(uint16_t)samples[i] << 16);
+			}
+		}
+	}
+	written_samples += frames * 2;
+	writes++;
 	if (stop_on_write) {
 		pthread_mutex_lock(&lock); running = false; pthread_mutex_unlock(&lock);
 	}
@@ -136,6 +156,10 @@ void bluetooth_receiver_ask_to_stream(void) { stream_asks++; }
 static int realtime_calls;
 void thread_be_realtime(const char *name, int priority) { (void)name; (void)priority; realtime_calls++; }
 void thread_be_background(const char *name) { (void)name; }
+/* Receiver mode asks the Bluetooth worker to raise bluealsa's A2DP codec
+ * thread too, not only the transmitter's encoder. */
+static int promote_requests;
+void bluetooth_request_encoder_promote(void) { promote_requests++; }
 
 /* Not idle: this sender is streaming, which is why the silence has to be
  * answered with an invitation rather than with waiting. */
@@ -162,19 +186,23 @@ static void run_format(unsigned bits, snd_pcm_format_t expected) {
 	strcpy(fake_info.codec, bits == 24 ? "aptX-HD" : "SBC");
 	fake_info.rate = 48000; fake_info.channels = 2; fake_info.bits = bits;
 	requested_format = 0; nonblock_enabled = capture_closed = output_closed = output_bits = writes = reads = 0;
+	written_frames = 0; written_samples = 0;
 	eq_s32_calls = eq_s16_calls = 0;
+	int promotes_before = promote_requests;
 	pthread_mutex_lock(&lock); running = true; session_id = 7; pthread_mutex_unlock(&lock);
 	bool heard = false;
 	assert(capture_session("AA:BB:CC:DD:EE:FF", "source", false, true, 7, &heard) == SESSION_OVER);
 	assert(heard && requested_format == expected && requested_rate == 48000 && requested_channels == 2);
-	assert(nonblock_enabled == 1 && reads == 2 && writes == 1 && capture_closed == 1 && output_closed == 1);
+	assert(nonblock_enabled == 1 && reads > 2 && writes >= 1 && capture_closed == 1 && output_closed == 1);
+	assert(written_samples > 0);
 	assert(written[0] == (bits == 16 ? 0x12340000 : 0x12345600));
 	assert(written[1] == (int32_t)0x80000000u && written[2] == 0);
 	assert(written[3] == (bits == 16 ? 0x7fff0000 : 0x7fffff00));
 	/* The same equaliser a decoded track goes through, on the 32-bit words that
 	 * are about to be written, in the sender's rate and channel count. */
-	assert(eq_s32_calls == 1 && eq_s16_calls == 0);
+	assert(eq_s32_calls > 0 && eq_s16_calls == 0);
 	assert(eq_last_frames == 2 && eq_last_channels == 2 && eq_last_rate == 48000);
+	assert(promote_requests > promotes_before);
 }
 
 /* A sender that changes codec publishes nothing for a moment while bluealsa
@@ -190,6 +218,7 @@ static void test_codec_change_mid_session(void) {
 	fake_info.bits = 16;
 	requested_format = 0;
 	nonblock_enabled = capture_closed = output_closed = output_bits = writes = reads = 0;
+	written_frames = 0; written_samples = 0;
 	pthread_mutex_lock(&lock);
 	running = true;
 	session_id = 21;
@@ -339,6 +368,7 @@ static void test_session_asks_for_the_aptx_buffer(void) {
 		fake_info.rate = 48000; fake_info.channels = 2; fake_info.bits = 16;
 		output_latency_asked = 0; eq_s32_calls = eq_s16_calls = 0;
 		nonblock_enabled = capture_closed = output_closed = output_bits = writes = reads = 0;
+		written_frames = 0; written_samples = 0;
 		pthread_mutex_lock(&lock); running = true; session_id = 61; memset(&state, 0, sizeof(state)); pthread_mutex_unlock(&lock);
 		bool heard = false;
 		assert(capture_session("AA:BB:CC:DD:EE:FF", "source", false, true, 61, &heard) == SESSION_OVER);
@@ -355,11 +385,12 @@ static void test_equaliser_on_the_16_bit_fallback(void) {
 	refuse_32bit = true;
 	eq_s32_calls = eq_s16_calls = 0;
 	nonblock_enabled = capture_closed = output_closed = output_bits = writes = reads = 0;
+	written_frames = 0; written_samples = 0;
 	pthread_mutex_lock(&lock); running = true; session_id = 62; memset(&state, 0, sizeof(state)); pthread_mutex_unlock(&lock);
 	bool heard = false;
 	assert(capture_session("AA:BB:CC:DD:EE:FF", "source", false, true, 62, &heard) == SESSION_OVER);
 	refuse_32bit = false;
-	assert(heard && output_bits == 16 && eq_s16_calls == 1 && eq_s32_calls == 0);
+	assert(heard && output_bits == 16 && eq_s16_calls > 0 && eq_s32_calls == 0);
 	assert(eq_last_frames == 2 && eq_last_channels == 2 && eq_last_rate == 48000);
 }
 
@@ -371,11 +402,12 @@ static void test_overrun_is_recovered(void) {
 	fake_info.rate = 48000; fake_info.channels = 2; fake_info.bits = 16;
 	recover_ok = true; recover_calls = 0; overrun_on_read = 2;
 	nonblock_enabled = capture_closed = output_closed = output_bits = writes = reads = 0;
+	written_frames = 0; written_samples = 0;
 	pthread_mutex_lock(&lock); running = true; session_id = 63; memset(&state, 0, sizeof(state)); pthread_mutex_unlock(&lock);
 	bool heard = false;
 	assert(capture_session("AA:BB:CC:DD:EE:FF", "source", false, true, 63, &heard) == SESSION_OVER);
 	recover_ok = false;
-	assert(recover_calls == 1 && heard && writes == 1 && capture_closed == 1);
+	assert(recover_calls == 1 && heard && writes >= 1 && capture_closed == 1);
 }
 
 /* The PCM opens while the phone is still paused. The phone being played a
@@ -391,6 +423,7 @@ static void test_pause_then_play_is_not_a_dead_pcm(void) {
 	fake_info.rate = 48000; fake_info.channels = 2; fake_info.bits = 16;
 	silent_pcm = true; fake_playing = false;
 	reads = capture_closed = output_closed = writes = 0;
+	written_frames = 0; written_samples = 0;
 	pthread_mutex_lock(&lock); running = true; session_id = 64; memset(&state, 0, sizeof(state)); pthread_mutex_unlock(&lock);
 
 	/* "Playing" arrives well after the time allowed (40 ms here) has gone by

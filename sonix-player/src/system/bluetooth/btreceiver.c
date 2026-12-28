@@ -5,6 +5,7 @@
 #include "src/system/audio/audio.h"
 #include "src/system/audio/eq.h"
 #include "src/system/bluetooth/bluetooth.h"
+#include "src/system/bluetooth/btrxring.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
@@ -105,6 +106,21 @@ static int output_ms(void) {
 #define APTX_CAPTURE_MS_DEFAULT 160
 #define APTX_OUTPUT_MS_DEFAULT 360
 
+// The ring between the phone's clock and the DAC's. The DAC runs at its own
+// oscillator while bluealsa decodes at the sender's clock; over a radio shared
+// with Wi-Fi, a delivery a few milliseconds late is enough to empty a short
+// output buffer and be heard as a stutter. A 150 ms ring keeps a clean delay in
+// hand before playback starts and absorbs that jitter without dropping frames.
+// The ceiling bounds a sender whose clock runs ahead of this one.
+//
+//   [bluetooth]
+//   receiver_jitter_ms = 150   what is kept in hand
+//   receiver_ring_ms   = 400   the hard ceiling
+#define RING_MS_DEFAULT 150
+#define RING_CEILING_MS_DEFAULT 400
+#define RING_MS_MIN 20
+#define RING_MS_MAX 400
+
 static bool gets_deeper_buffers(const char *codec) { return codec && strcasecmp(codec, "aptX") == 0; }
 
 static int widened_ms(int plain, const char *key, long fallback) {
@@ -125,6 +141,20 @@ static int capture_ms_for(const char *codec) {
 static int output_ms_for(const char *codec) {
 	int plain = output_ms();
 	return gets_deeper_buffers(codec) ? widened_ms(plain, "receiver_aptx_output_ms", APTX_OUTPUT_MS_DEFAULT) : plain;
+}
+
+static int ring_ms(void) {
+	int ms = (int)config_get_int("bluetooth", "receiver_jitter_ms", RING_MS_DEFAULT);
+	if (ms < RING_MS_MIN) ms = RING_MS_MIN;
+	if (ms > RING_MS_MAX) ms = RING_MS_MAX;
+	return ms;
+}
+
+static int ring_ceiling_ms(int target_ms) {
+	int ms = (int)config_get_int("bluetooth", "receiver_ring_ms", RING_CEILING_MS_DEFAULT);
+	if (ms < target_ms) ms = target_ms;
+	if (ms > RING_MS_MAX + 400) ms = RING_MS_MAX + 400;
+	return ms;
 }
 
 // How long after the last frame the stream still counts as live. A sender that
@@ -350,6 +380,164 @@ static int wait_capture(snd_pcm_t *pcm) {
 #define FIRST_FRAME_MS 3000
 #endif
 
+// ---------------------------------------------------------------------------
+// the thread that feeds the DAC
+//
+// Decoding runs at the sending phone's clock; the DAC runs at its own. The
+// capture thread above drains bluealsa into a ring, and this thread owns the
+// output and does nothing but copy frames out of the ring and write them. Over
+// a radio shared with Wi-Fi, deliveries are bursty; the ring supplies the slack
+// instead of letting every late packet take the DAC under its buffer.
+// ---------------------------------------------------------------------------
+
+typedef enum {
+	PLAYOUT_RUNNING,	// feeding the DAC
+	PLAYOUT_FINISHED,	// the capture side ended; the ring was played out and it stopped
+	PLAYOUT_FAILED,		// the output stopped taking frames, which ends the session
+} playout_state_t;
+
+typedef struct {
+	pthread_mutex_t lock;
+	playout_state_t state;
+	bool consumer_gone; // set by the capture thread when it stops producing
+	btrxring_t *ring;
+	unsigned rate;
+	unsigned frame_bytes;
+	// Counters, under `lock`. Read once when the session ends and printed if
+	// any of them is non-zero: they say which side of the ring starved.
+	unsigned starved;   // reads that emptied the ring completely
+	unsigned long long frames_out;
+} playout_t;
+
+#define PLAYOUT_WAIT_MS 200
+#define PRODUCER_WAIT_MS 200
+
+// Under out->lock.
+static bool playout_running(playout_t *out) { return out->state == PLAYOUT_RUNNING; }
+
+static bool playout_live(playout_t *out) {
+	pthread_mutex_lock(&out->lock);
+	bool live = playout_running(out);
+	pthread_mutex_unlock(&out->lock);
+	return live;
+}
+
+static bool playout_failed(playout_t *out) {
+	pthread_mutex_lock(&out->lock);
+	bool failed = out->state == PLAYOUT_FAILED;
+	pthread_mutex_unlock(&out->lock);
+	return failed;
+}
+
+// One write of `count` frames. audio_external_write() owns the recovery -- an
+// underrun is prepared over, a suspended device is resumed, the route is
+// followed when it moves -- and what it cannot recover from, it answers with
+// zero. That is the one case here: the PCM was closed under it and the session
+// has to be reopened.
+static bool playout_write(playout_t *out, const void *frames, int count) {
+	int written = 0;
+	while (written < count) {
+		const void *at = (const char *)frames + (size_t)written * out->frame_bytes;
+		int got = audio_external_write(at, count - written);
+		if (got > 0) {
+			written += got;
+			pthread_mutex_lock(&out->lock);
+			out->frames_out += (unsigned long long)got;
+			pthread_mutex_unlock(&out->lock);
+			continue;
+		}
+		if (got == 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Waits until the ring holds its target depth. One clean delay at the start of
+// a session instead of a handful of underruns while the phone fills the pipe.
+static void playout_prime(playout_t *out) {
+	uint32_t started = now_ms();
+	for (;;) {
+		pthread_mutex_lock(&out->lock);
+		bool run = playout_running(out);
+		bool gone = out->consumer_gone;
+		bool ready = btrxring_ready(out->ring);
+		pthread_mutex_unlock(&out->lock);
+		if (!run || gone || ready) {
+			return;
+		}
+		if (now_ms() - started >= 3000) {
+			return; // a sender that never fills the ring: play what there is
+		}
+		unsigned serial = btrxring_serial(out->ring);
+		btrxring_wait(out->ring, serial, PLAYOUT_WAIT_MS);
+	}
+}
+
+static void *playout_worker(void *arg) {
+	playout_t *out = arg;
+	int rt = (int)config_get_int("bluetooth", "receiver_rt_priority", 10);
+	if (rt > 0) {
+		thread_be_realtime("btrxplay", rt);
+	} else {
+		thread_be_background("btrxplay");
+	}
+
+	unsigned chunk = (unsigned)config_get_int("bluetooth", "receiver_output_ms", OUTPUT_MS_DEFAULT);
+	chunk = chunk < 20 ? 20 : (chunk > 200 ? 200 : chunk);
+	size_t frames_max = (size_t)((unsigned long long)out->rate * chunk / 1000u);
+	if (frames_max < CHUNK_FRAMES) {
+		frames_max = CHUNK_FRAMES;
+	}
+	void *buffer = malloc(frames_max * out->frame_bytes);
+	if (!buffer) {
+		pthread_mutex_lock(&out->lock);
+		out->state = PLAYOUT_FAILED;
+		pthread_mutex_unlock(&out->lock);
+		return NULL;
+	}
+
+	playout_prime(out);
+
+	for (;;) {
+		pthread_mutex_lock(&out->lock);
+		bool gone = out->consumer_gone;
+		bool failed = out->state == PLAYOUT_FAILED;
+		pthread_mutex_unlock(&out->lock);
+		if (failed) {
+			break;
+		}
+
+		unsigned took = btrxring_pop(out->ring, buffer, (unsigned)frames_max);
+		if (took == 0) {
+			if (gone) {
+				break;
+			}
+			unsigned serial = btrxring_serial(out->ring);
+			pthread_mutex_lock(&out->lock);
+			out->starved++;
+			pthread_mutex_unlock(&out->lock);
+			btrxring_wait(out->ring, serial, PLAYOUT_WAIT_MS);
+			continue;
+		}
+
+		if (!playout_write(out, buffer, (int)took)) {
+			pthread_mutex_lock(&out->lock);
+			out->state = PLAYOUT_FAILED;
+			pthread_mutex_unlock(&out->lock);
+			break;
+		}
+	}
+
+	free(buffer);
+	pthread_mutex_lock(&out->lock);
+	if (out->state != PLAYOUT_FAILED) {
+		out->state = PLAYOUT_FINISHED;
+	}
+	pthread_mutex_unlock(&out->lock);
+	return NULL;
+}
+
 typedef enum {
 	SESSION_OVER,	// nothing more to try: the mode ends
 	SESSION_AGAIN,	// the configuration moved; open whatever replaced it
@@ -433,12 +621,38 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 		return SESSION_OVER;
 	}
 
+	// What one frame is on the way into the ring: the output's format, which is
+	// the capture format unless the 16-to-32 widening happened above.
+	unsigned out_bits = widen ? 32 : capture_bits;
+	unsigned frame_bytes = channels * (out_bits / 8);
+
+	// The buffer between the sender's clock and the DAC's, sized for the stream
+	// actually running: the same milliseconds of slack at any sample rate.
+	int target_ms = ring_ms();
+	btrxring_t *ring = btrxring_create(rate, frame_bytes, (unsigned)target_ms,
+									   (unsigned)ring_ceiling_ms(target_ms));
+	if (!ring) {
+		fprintf(stderr, "btreceiver: no memory for the %d ms jitter buffer\n", target_ms);
+		audio_external_end();
+		snd_pcm_close(pcm);
+		set_error(session, tr("btreceiver_not_enough_memory"));
+		return SESSION_OVER;
+	}
+
+	if (!session_live(session)) {
+		btrxring_destroy(ring);
+		audio_external_end();
+		snd_pcm_close(pcm);
+		return SESSION_OVER;
+	}
+
 	size_t in_frame = (size_t)channels * (capture_bits / 8);
 	void *chunk = malloc(CHUNK_FRAMES * in_frame);
 	int32_t *wide = widen ? malloc(CHUNK_FRAMES * (size_t)channels * sizeof(int32_t)) : NULL;
 	if (!chunk || (widen && !wide)) {
 		free(chunk);
 		free(wide);
+		btrxring_destroy(ring);
 		audio_external_end();
 		snd_pcm_close(pcm);
 		set_error(session, tr("btreceiver_not_enough_memory"));
@@ -447,18 +661,36 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 
 	fprintf(stderr, "btreceiver: %s is sending %s %u Hz %u ch %u bit\n", mac, info.codec[0] ? info.codec : "?", rate,
 			channels, in_bits);
+	fprintf(stderr, "btreceiver: %d ms buffer kept in hand, %u ms ceiling; the DAC gets its own thread\n",
+			(int)btrxring_target_ms(ring), btrxring_capacity_ms(ring));
 
 	// The PCM is open: whatever the last attempt complained about is over.
 	set_error(session, NULL);
+
+	playout_t out;
+	memset(&out, 0, sizeof(out));
+	pthread_mutex_init(&out.lock, NULL);
+	out.ring = ring;
+	out.rate = rate;
+	out.frame_bytes = frame_bytes;
+	out.state = PLAYOUT_RUNNING;
+
+	pthread_t play_thread;
+	bool have_play = pthread_create(&play_thread, NULL, playout_worker, &out) == 0;
+	if (!have_play) {
+		fprintf(stderr, "btreceiver: could not start the output thread; playing from this one\n");
+	}
 
 	bool again = false;
 	bool heard = false;
 	int empty = 0;
 	uint32_t began = now_ms();
 	uint32_t watched = now_ms();
+	uint32_t promote_next = 0;
 	// When the sender was first seen saying it is playing on this PCM, for the
 	// first-frame check below; 0 while it has not said so.
 	uint32_t playing_since = 0;
+	unsigned pushed = 0, dropped = 0;
 	// Overruns of the capture side, for the log: a ring that is full is dropped
 	// and recovered without a word, and a stutter can come from there as well as
 	// from the output running dry.
@@ -466,12 +698,20 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 	bool overrun_said = false;
 	uint32_t overrun_said_at = 0;
 
-	for (;;) {
+	while (!have_play || playout_live(&out)) {
 		pthread_mutex_lock(&lock);
 		bool go = running && session == session_id;
 		pthread_mutex_unlock(&lock);
 		if (!go) {
 			break;
+		}
+
+		// Keep bluealsa's A2DP codec/IO thread prioritised in receiver mode too.
+		// Only the codec thread is raised; the manager and transport threads stay
+		// at normal priority. The worker does the /proc walk, never this thread.
+		if (now_ms() >= promote_next || now_ms() < promote_next - 60000) {
+			promote_next = now_ms() + 5000;
+			bluetooth_request_encoder_promote();
 		}
 
 		// What the other end is sending, asked of bluealsa rather than of the
@@ -492,13 +732,6 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 			if (answered != info_serial && bluetooth_receiver_stream(&now) && now.rate > 0 &&
 				(now.rate != rate || now.channels != channels || now.bits != in_bits ||
 				 strcmp(now.codec, info.codec) != 0)) {
-				// Published before the reopen, not after it. The codec line on
-				// the page and the tick in its codec menu are two reads of this
-				// one answer, and leaving this one until the new session opened
-				// is what made them disagree for a moment after every change:
-				// the menu said AAC because bluealsa had already said so, while
-				// the line above still said the codec the old session opened
-				// with. Both now follow bluealsa as soon as it has moved on.
 				bt_stream_t seen = now;
 				if (!seen.codec[0]) {
 					snprintf(seen.codec, sizeof(seen.codec), "%s", info.codec);
@@ -514,17 +747,6 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 		// A PCM that opened on a transport that is no longer there does not fail
 		// and does not error: it simply never delivers. The sender's own AVRCP
 		// status is what separates that from a sender that is paused.
-		//
-		// The time allowed is counted from when the sender says it is playing, not
-		// from when the PCM opened. The PCM is opened while the phone is still
-		// paused -- the page opens it on the link coming up -- and a phone that is
-		// left paused for more than three seconds and then played has simply not
-		// started yet: counted from the open, the very first poll after "playing"
-		// found the time already up and took a live PCM away. In the log this was
-		// worked from that happened three times in twelve minutes, each one
-		// 21 to 70 ms after the phone said "playing", each one closing and opening
-		// the DAC again for nothing; the last of the three is the final line of a
-		// log that then stops.
 		if (watchdog && !heard) {
 			if (bluetooth_receiver_playing()) {
 				if (!playing_since) {
@@ -542,7 +764,31 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 			}
 		}
 
-		snd_pcm_sframes_t got = snd_pcm_readi(pcm, chunk, CHUNK_FRAMES);
+		// Never read more than the ring can take: a read of a full chunk into a
+		// ring with less room is frames the phone sent that this side threw
+		// away. Reading less is free -- snd_pcm_readi takes what is there and
+		// the rest stays in bluealsa's buffer for the next turn.
+		snd_pcm_uframes_t ask = CHUNK_FRAMES;
+		if (have_play) {
+			unsigned want = CHUNK_FRAMES;
+			unsigned half = btrxring_capacity_frames(ring) / 2;
+			if (half < want) {
+				want = half ? half : 1;
+			}
+			unsigned room = btrxring_room(ring);
+			if (room < want) {
+				unsigned serial = btrxring_serial(ring);
+				if (btrxring_room(ring) < want) {
+					btrxring_wait(ring, serial, PRODUCER_WAIT_MS);
+				}
+				continue;
+			}
+			if (room < CHUNK_FRAMES) {
+				ask = (snd_pcm_uframes_t)room;
+			}
+		}
+
+		snd_pcm_sframes_t got = snd_pcm_readi(pcm, chunk, ask);
 		if (got == -EAGAIN || got == 0) {
 			int ready = wait_capture(pcm);
 			if (ready > 0) usleep(1000); // a lying readiness cannot spin FIFO
@@ -608,28 +854,72 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 		// (graphic, MSEB and parametric): what comes from the phone is PCM like any
 		// other, and without this the control centre's EQ and PEQ switches did
 		// nothing to it. It returns at once when all three are off.
+		const void *src = chunk;
 		if (widen) {
-			const int16_t *src = chunk;
+			const int16_t *narrow = chunk;
 			for (snd_pcm_sframes_t i = 0; i < got * (snd_pcm_sframes_t)channels; i++) {
-				wide[i] = (int32_t)((uint32_t)(uint16_t)src[i] << 16);
+				wide[i] = (int32_t)((uint32_t)(uint16_t)narrow[i] << 16);
 			}
 			eq_process_s32(wide, (int)got, (int)channels, (int)rate);
-			audio_external_write(wide, (int)got);
+			src = wide;
 		} else {
 			if (capture_bits == 32) {
 				eq_process_s32((int32_t *)chunk, (int)got, (int)channels, (int)rate);
 			} else {
 				eq_process((short *)chunk, (int)got, (int)channels, (int)rate);
 			}
-			audio_external_write(chunk, (int)got);
+		}
+		unsigned count = (unsigned)got;
+		pushed += count;
+		if (have_play) {
+			unsigned took = btrxring_push(ring, src, count);
+			dropped += count - took;
+		} else if (!playout_write(&out, src, (int)count)) {
+			if (!session_live(session)) {
+				break;
+			}
+			again = true;
+			break;
 		}
 	}
 
+	// The capture side is done. Tell the output thread that nothing more is
+	// coming, so it plays out what it has and stops: a codec change is not the
+	// moment to throw away audio the user has already been sent. An explicit
+	// stop or a dead session has nothing to play out, so clear the ring and
+	// let the output thread finish immediately.
+	bool still_live = session_live(session);
+	pthread_mutex_lock(&out.lock);
+	out.consumer_gone = true;
+	pthread_mutex_unlock(&out.lock);
+	if (!still_live) {
+		btrxring_clear(ring);
+	}
+	if (have_play) {
+		pthread_join(play_thread, NULL);
+	}
+	unsigned starved = out.starved;
+	unsigned long long played = out.frames_out;
+	bool output_failed = playout_failed(&out);
+	if (starved || dropped) {
+		fprintf(stderr, "btreceiver: session over: %llu frames played, %u starved reads, %u frames dropped, "
+						"peak buffer %u ms of %u\n",
+				played, starved, dropped,
+				(unsigned)btrxring_high_water(ring) * 1000u / (rate ? rate : 1),
+				btrxring_capacity_ms(ring));
+	}
+	pthread_mutex_destroy(&out.lock);
+
 	free(chunk);
 	free(wide);
+	btrxring_destroy(ring);
 	audio_external_end();
 	snd_pcm_close(pcm);
 	*heard_out = heard;
+	if (output_failed && !again) {
+		fprintf(stderr, "btreceiver: the output stopped taking frames; opening the session again\n");
+		again = true;
+	}
 	return again ? SESSION_AGAIN : SESSION_OVER;
 }
 

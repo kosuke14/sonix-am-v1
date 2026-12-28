@@ -166,10 +166,11 @@ void bluetooth_power_down_stack(void);
 bool bluetooth_audio_active(void);
 
 // Stock bluealsa lacks --io-rt-priority and leaves its A2DP codec threads at
-// SCHED_OTHER. Promote only the ba-a2dp-* encoder threads to SCHED_FIFO at
+// SCHED_OTHER. Promote only the ba-a2dp-* IO/codec threads (the encoder in
+// transmitter mode, the decoder in receiver mode) to SCHED_FIFO at
 // [bluetooth] io_rt_priority, never the manager/transport/SCO threads, so the
 // packet deadline is met without freezing the UI on the single core. Returns
-// true when at least one encoder thread was raised.
+// true when at least one codec thread was raised.
 bool bluetooth_promote_encoder_threads(void);
 
 // Asks the Bluetooth worker to do that walk, for callers on a playback or

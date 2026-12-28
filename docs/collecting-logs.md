@@ -147,6 +147,38 @@ this protection, compare the `bluealsa: Missing RTP packets` and
 before and after, with the same source and placement. The policy is not a
 radio-firmware repair and has not been validated on a physical V1 here.
 
+### Bluetooth receiver buffers and logs
+
+Receiver audio now passes through a jitter buffer between bluealsa (running on
+the phone's clock) and the DAC (running on its own oscillator), with a separate
+output thread. This absorbs bursty delivery and Wi-Fi coexistence jitter instead
+of letting it empty the DAC buffer.
+
+- `btreceiver: 150 ms buffer kept in hand, ... ms ceiling; the DAC gets its own
+  thread` — the session opened with the jitter buffer.
+- `btreceiver: session over: N frames played, S starved reads, D frames dropped,
+  peak buffer P ms of C` — printed when the output starved (late incoming audio)
+  or the ring filled (phone clock ahead of this one). Peak depth and counters
+  separate a late link from a clock mismatch.
+- `btreceiver: the capture ring overran ...` — bluealsa delivered faster than
+  the receiver thread could drain it.
+- `bluetooth: A2DP codec threads raised to SCHED_FIFO ...` — bluealsa's A2DP
+  decode/IO thread (receiver) or encode thread (transmitter) was promoted.
+  Only `ba-a2dp-*` threads are raised; manager/transport threads stay normal.
+
+Settings in `[bluetooth]` (`/usr/data/device_config.ini`):
+
+```
+receiver_jitter_ms = 150   # ring depth kept before playback; 20..400 ms
+receiver_ring_ms   = 400   # hard ring ceiling
+receiver_rt_priority = 10  # receiver and output threads; 0 disables RT
+io_rt_priority       = 12  # bluealsa A2DP codec/IO thread; 0 disables promotion
+```
+
+`receiver_jitter_ms` trades latency for tolerance to a bad shared radio. The
+older `receiver_capture_ms`, `receiver_output_ms` and aptX-specific
+`receiver_aptx_*_ms` settings still apply underneath it.
+
 ### Bluetooth receiver: stutter, the phone's volume, and a freeze
 
 These are the lines the receiver writes to `sonix_player.log` (the player's log,

@@ -590,13 +590,15 @@ static bool process_running(const char *name) {
 
 // Stock bluealsa names its per-stream A2DP codec threads ba-a2dp-<codec>:
 // ba-a2dp-sbc, ba-a2dp-aac, ba-a2dp-aptx, ba-a2dp-aptx-hd, ba-a2dp-ldac,
-// ba-a2dp-uat and ba-a2dp-uat_tws. Everything else in the daemon -- manager,
-// transport, RFCOMM and SCO helpers -- is setup/control work. Only the codec
-// threads have a hard packet deadline; raising the control threads to FIFO let
-// them starve the UI and playback thread on the single core (1.8.0.12 froze),
-// while leaving the codec threads at SCHED_OTHER let decode/UI bursts starve
-// the encoder and caused the Bluetooth dropouts again (1.8.0.13). Match the
-// exact A2DP codec prefix so only the deadline-bound threads are promoted.
+// ba-a2dp-uat and ba-a2dp-uat_tws. In transmitter mode that thread encodes;
+// in receiver mode it reads the phone's RTP and decodes it, so both directions
+// have the same hard packet deadline. Everything else in the daemon -- manager,
+// transport, RFCOMM and SCO helpers -- is setup/control work. Raising the
+// control threads to FIFO let them starve the UI and playback thread on the
+// single core (1.8.0.12 froze), while leaving the codec threads at SCHED_OTHER
+// let decode/UI bursts starve the stream and caused Bluetooth dropouts
+// (1.8.0.13). Match the exact A2DP codec prefix so only deadline-bound threads
+// are promoted.
 static bool bluetooth_thread_is_a2dp_encoder(const char *comm) {
 	return comm && strncmp(comm, "ba-a2dp-", 8) == 0;
 }
@@ -661,7 +663,7 @@ bool bluetooth_promote_encoder_threads(void) {
 	bt_promote_t ctx = {.priority = wanted, .total = 0, .raised = 0};
 	for_each_process("bluealsa", promote_encoder_proc, &ctx);
 	if (ctx.raised > 0) {
-		fprintf(stderr, "bluetooth: A2DP encoder threads raised to SCHED_FIFO %d (%d of %d A2DP threads)\n",
+		fprintf(stderr, "bluetooth: A2DP codec threads raised to SCHED_FIFO %d (%d of %d A2DP threads)\n",
 				wanted, ctx.raised, ctx.total);
 	}
 	return ctx.raised > 0;

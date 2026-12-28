@@ -58,6 +58,8 @@ bool power_screen_is_on(void) { return true; }
 
 void clock_network_sync(void) {}
 
+void ota_auto_link_online(void) {}
+
 void thread_be_background(const char *name) { (void)name; }
 
 void deadline_in_ms(struct timespec *out, unsigned int ms) {

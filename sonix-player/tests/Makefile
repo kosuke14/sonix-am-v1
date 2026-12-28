@@ -690,7 +690,7 @@ $(BUILD)/test_dlna_cast: $(DLNACAST_SRC) $(ROOT)/src/system/remote/dlna_cast.h \
 # Bluetooth's real A2DP-direction decision, startup wait policy and D-Bus
 # signal cache, with fake controller/process state. No radio or ALSA required.
 .PHONY: bluetooth btvolume
-bluetooth: $(BUILD)/test_bluetooth $(BUILD)/test_btstack $(BUILD)/test_btreceiver $(BUILD)/test_btmetadata $(BUILD)/test_btdiscovery $(BUILD)/test_btpcmvolume $(BUILD)/test_btvolume
+bluetooth: $(BUILD)/test_bluetooth $(BUILD)/test_btstack $(BUILD)/test_btreceiver $(BUILD)/test_btmetadata $(BUILD)/test_btdiscovery $(BUILD)/test_btpcmvolume $(BUILD)/test_btvolume $(BUILD)/test_btrxring
 	$(BUILD)/test_bluetooth
 	$(BUILD)/test_btstack
 	$(BUILD)/test_btreceiver
@@ -698,6 +698,11 @@ bluetooth: $(BUILD)/test_bluetooth $(BUILD)/test_btstack $(BUILD)/test_btreceive
 	$(BUILD)/test_btdiscovery
 	$(BUILD)/test_btpcmvolume
 	$(BUILD)/test_btvolume
+	$(BUILD)/test_btrxring
+
+$(BUILD)/test_btrxring: test_btrxring.c $(ROOT)/src/system/bluetooth/btrxring.c $(ROOT)/src/system/bluetooth/btrxring.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_btrxring.c $(LDFLAGS) $(LDLIBS)
 
 btvolume: $(BUILD)/test_btvolume
 	$(BUILD)/test_btvolume
@@ -713,9 +718,11 @@ $(BUILD)/test_btstack: test_btstack.c $(ROOT)/src/system/bluetooth/btstack.c \
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_btstack.c $(LDFLAGS) $(LDLIBS)
 
-$(BUILD)/test_btreceiver: test_btreceiver.c $(ROOT)/src/system/bluetooth/btreceiver.c btrx-stubs/alsa/asoundlib.h
+$(BUILD)/test_btreceiver: test_btreceiver.c $(ROOT)/src/system/bluetooth/btreceiver.c \
+                          $(ROOT)/src/system/bluetooth/btrxring.c $(ROOT)/src/system/bluetooth/btrxring.h \
+                          btrx-stubs/alsa/asoundlib.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) -Ibtrx-stubs $(CFLAGS) -o $@ test_btreceiver.c $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) -Ibtrx-stubs $(CFLAGS) -o $@ test_btreceiver.c $(ROOT)/src/system/bluetooth/btrxring.c $(LDFLAGS) $(LDLIBS)
 
 $(BUILD)/test_btmetadata: test_btmetadata.c $(ROOT)/src/system/bluetooth/btstack.c $(ROOT)/src/system/bluetooth/dbuslite.c
 	@mkdir -p $(BUILD)

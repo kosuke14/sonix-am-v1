@@ -1495,7 +1495,10 @@ static void receiver_coexistence(void) {
 	}
 	g_receiver_attempted = true;
 	if (wpa1("disconnect", reply, sizeof(reply)) != 0 || !wpa_ok(reply)) {
-		fprintf(stderr, "wifi: receiver coexistence: disconnect failed\n");
+		// A transient refusal must not leave Wi-Fi associated for the rest of
+		// the receiver session: clear the guard so the next poll tries again.
+		g_receiver_attempted = false;
+		fprintf(stderr, "wifi: receiver coexistence: disconnect failed; will retry\n");
 		return;
 	}
 	g_receiver_disconnected = true;
