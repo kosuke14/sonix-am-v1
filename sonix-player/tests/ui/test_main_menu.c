@@ -1068,6 +1068,20 @@ int main(int argc, char **argv) {
 	lv_obj_send_event(animations_toggle, LV_EVENT_VALUE_CHANGED, NULL);
 	assert(config_get_bool("ui", "animations", false));
 
+	/* The touch ripple toggle is on by default and persists its choice. */
+	assert(config_get_bool("ui", "ripple", true));
+	lv_obj_t *ripple_label = find_label(appearance_screen, tr("appearance_ui_ripple"));
+	assert(ripple_label);
+	assert(find_label(appearance_screen, tr("appearance_ui_ripple_note")));
+	lv_obj_t *ripple_toggle = child_of_type(lv_obj_get_parent(ripple_label), &lv_switch_class);
+	assert(ripple_toggle && lv_obj_has_state(ripple_toggle, LV_STATE_CHECKED));
+	lv_obj_set_state(ripple_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(ripple_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(!config_get_bool("ui", "ripple", true));
+	lv_obj_set_state(ripple_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(ripple_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(config_get_bool("ui", "ripple", true));
+
 	lv_obj_t *books_label = find_label(appearance_screen, tr("appearance_home_books"));
 	assert(books_label);
 	lv_obj_t *books_toggle = child_of_type(lv_obj_get_parent(books_label), &lv_switch_class);

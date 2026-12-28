@@ -250,8 +250,9 @@ int main(void) {
 	switch_screen(plain);
 	assert(scroll_y(plain_list) == 2 * ROW_H);
 
-	// --- Ordinary page changes cross-fade the page being left over the new
-	// one with easing; the overlay lasts 280 ms and is cleaned up afterwards.
+	// --- Ordinary page changes slide and cross-fade: the old page eases out
+	// to the left while the new one eases in from the right, with the old
+	// snapshot fading over the same 280 ms. Everything is cleaned up after.
 	lv_tick_inc(400);
 	lv_timer_handler();
 	unsigned int top_children = lv_obj_get_child_count(lv_layer_top());
@@ -261,15 +262,78 @@ int main(void) {
 	lv_obj_t *fade = lv_obj_get_child(lv_layer_top(), (int32_t)top_children);
 	assert(fade);
 	assert(lv_obj_get_style_opa(fade, LV_PART_MAIN) == LV_OPA_COVER);
+	assert(lv_obj_get_style_x(fade, LV_PART_MAIN) == 0);
+	assert(lv_obj_get_style_x(settings, LV_PART_MAIN) == 240);
 	lv_tick_inc(100);
 	lv_timer_handler();
 	lv_opa_t mid = lv_obj_get_style_opa(fade, LV_PART_MAIN);
 	assert(mid > LV_OPA_TRANSP && mid < LV_OPA_COVER);
+	assert(lv_obj_get_style_x(fade, LV_PART_MAIN) < 0);
+	assert(lv_obj_get_style_x(settings, LV_PART_MAIN) > 0 && lv_obj_get_style_x(settings, LV_PART_MAIN) < 240);
+	lv_tick_inc(300);
+	lv_timer_handler();
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+	assert(lv_obj_get_style_x(settings, LV_PART_MAIN) == 0);
+
+	// --- Going back through the chevron reverses that motion: the old page
+	// moves out to the right and the previous page enters from the left.
+	switch_screen(main_menu_screen); // multi-page home jump: fade only below
+	lv_tick_inc(400);
+	lv_timer_handler();
+	switch_screen(settings); // one forward step, pushing main menu
+	lv_tick_inc(400);
+	lv_timer_handler();
+	top_children = lv_obj_get_child_count(lv_layer_top());
+	back_btn_cb(NULL);
+	assert(lv_screen_active() == main_menu_screen);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children + 1);
+	fade = lv_obj_get_child(lv_layer_top(), (int32_t)top_children);
+	assert(fade);
+	lv_tick_inc(100);
+	lv_timer_handler();
+	mid = lv_obj_get_style_opa(fade, LV_PART_MAIN);
+	assert(mid > LV_OPA_TRANSP && mid < LV_OPA_COVER);
+	assert(lv_obj_get_style_x(fade, LV_PART_MAIN) > 0);
+	assert(lv_obj_get_style_x(main_menu_screen, LV_PART_MAIN) < 0);
+	lv_tick_inc(300);
+	lv_timer_handler();
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+	assert(lv_obj_get_style_x(main_menu_screen, LV_PART_MAIN) == 0);
+
+	// --- Multi-page jumps (control centre long-press links, Home) cross-fade
+	// only: neither page slides, both stay at x = 0.
+	top_children = lv_obj_get_child_count(lv_layer_top());
+	switcher_transition_fade_only_next();
+	switch_screen(sub);
+	assert(lv_screen_active() == sub);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children + 1);
+	fade = lv_obj_get_child(lv_layer_top(), (int32_t)top_children);
+	assert(fade);
+	lv_tick_inc(100);
+	lv_timer_handler();
+	mid = lv_obj_get_style_opa(fade, LV_PART_MAIN);
+	assert(mid > LV_OPA_TRANSP && mid < LV_OPA_COVER);
+	assert(lv_obj_get_style_x(fade, LV_PART_MAIN) == 0);
+	assert(lv_obj_get_style_x(sub, LV_PART_MAIN) == 0);
 	lv_tick_inc(300);
 	lv_timer_handler();
 	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
 
-	// The animation switch turns the cross-fade off for instant page changes.
+	top_children = lv_obj_get_child_count(lv_layer_top());
+	switch_screen(main_menu_screen); // Home from a deep page
+	assert(lv_screen_active() == main_menu_screen);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children + 1);
+	fade = lv_obj_get_child(lv_layer_top(), (int32_t)top_children);
+	assert(fade);
+	lv_tick_inc(100);
+	lv_timer_handler();
+	assert(lv_obj_get_style_x(fade, LV_PART_MAIN) == 0);
+	assert(lv_obj_get_style_x(main_menu_screen, LV_PART_MAIN) == 0);
+	lv_tick_inc(300);
+	lv_timer_handler();
+	assert(lv_obj_get_child_count(lv_layer_top()) == top_children);
+
+	// The animation switch turns all page transitions off for instant changes.
 	config_set_bool("ui", "animations", false);
 	switch_screen(sub);
 	assert(lv_screen_active() == sub);
@@ -277,7 +341,7 @@ int main(void) {
 	config_set_bool("ui", "animations", true);
 
 	// A tile transition already has its own motion; the general page
-	// cross-fade stays out of its way.
+	// transition stays out of its way.
 	test_gridpage_active = true;
 	switch_screen(leaf);
 	assert(lv_screen_active() == leaf);

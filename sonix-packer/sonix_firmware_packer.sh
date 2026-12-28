@@ -669,7 +669,7 @@ if [ \"\$boot_sel\" = \"logo:4\" ]; then boot_waited=0; while [ \$boot_waited -l
 
 	# Anything else the overlay put in a directory of executables, and the
 	# kernel-module scripts with it.
-	for rel in $(cd "$MODEL_ASSETS" && find usr/bin module_driver -type f 2>/dev/null); do
+	for rel in $(cd "$MODEL_ASSETS" && find usr/bin module_driver etc/init.d -type f 2>/dev/null); do
 		[ -f "$SQUASH_DIR/$rel" ] || continue
 		chmod 755 "$SQUASH_DIR/$rel"
 	done

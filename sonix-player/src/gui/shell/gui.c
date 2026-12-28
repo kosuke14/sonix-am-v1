@@ -78,6 +78,7 @@
 #include "src/gui/settings/powersoundfilepage.h"
 #include "src/gui/shell/powermenu.h"
 #include "src/gui/shell/quickpanel.h"
+#include "src/gui/shell/ripple.h"
 #include "src/gui/bluetooth/btreceiverpage.h"
 #include "src/gui/audio/dacpage.h"
 #include "src/system/bluetooth/btreceiver.h"
@@ -776,6 +777,10 @@ void gui_init(gui_config_t *cfg) {
 
 	// Persistent back button that hides when on the main page
 	back_btn_init(cfg);
+
+	// Global touch ripple on every pointer input. The devices already exist:
+	// main.c creates the touch panel before gui_init().
+	ripple_init();
 
 	// Before the settings pages: the display page draws its screensaver switch
 	// from screensaver_get_enabled(), which is only true once this has read the

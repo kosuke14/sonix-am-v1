@@ -3070,6 +3070,9 @@ static void wifi_transfer_start_now(void *unused) {
 	if (from_player) {
 		player_sheet_close(false);
 	}
+	if (lv_screen_active() != wifitransfer_screen) {
+		switcher_transition_fade_only_next();
+	}
 	wifitransfer_page_open_started();
 	if (from_player) {
 		switcher_set_player_return(wifitransfer_screen);
@@ -3396,6 +3399,9 @@ static void open_page_now(lv_obj_t *screen) {
 	if (screen == lv_screen_active()) {
 		return; // already there: switching would record a step nobody took
 	}
+	// A long press on a control-centre button is a shortcut into the settings
+	// tree, not a step through the pages: cross-fade only, no sliding push.
+	switcher_transition_fade_only_next();
 	switch_screen(screen);
 	if (from_player) {
 		switcher_set_player_return(screen);

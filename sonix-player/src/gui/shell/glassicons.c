@@ -20,10 +20,13 @@ typedef struct {
 } badge_t;
 
 // Large enough for every page's badges plus a full font-size sweep of the
-// icons-only home grid (each footer height yields a fresh badge size). The
-// whole pool is freed together when the theme leaves Liquid Glass.
+// icons-only home grid (each footer height yields a fresh badge size). Only
+// pointers live in the pool: each rendered badge is allocated on demand, so a
+// theme that never uses Liquid Glass keeps none of it resident. The whole pool
+// is freed together when the theme leaves Liquid Glass.
 #define BADGE_POOL 512
-static badge_t badges[BADGE_POOL];
+static badge_t *badges[BADGE_POOL];
+static int badge_count;
 
 static uint32_t pack(lv_color_t c) { return ((uint32_t)c.red << 16) | ((uint32_t)c.green << 8) | c.blue; }
 
@@ -182,9 +185,10 @@ static void render_badge(uint8_t *buf, int size, lv_color_t tint, bool tinted, c
 }
 
 static const lv_image_dsc_t *badge_lookup(const lv_image_dsc_t *glyph, int size, uint32_t key) {
-	for (int i = 0; i < BADGE_POOL; i++) {
-		if (badges[i].used && badges[i].glyph == glyph && badges[i].size == size && badges[i].color == key) {
-			return &badges[i].dsc;
+	for (int i = 0; i < badge_count; i++) {
+		badge_t *b = badges[i];
+		if (b && b->used && b->glyph == glyph && b->size == size && b->color == key) {
+			return &b->dsc;
 		}
 	}
 	return NULL;
@@ -210,29 +214,25 @@ const lv_image_dsc_t *glass_icon_badge(const lv_image_dsc_t *glyph, int size, lv
 	if (cached) {
 		return cached;
 	}
-	int slot = -1;
-	for (int i = 0; i < BADGE_POOL; i++) {
-		if (!badges[i].used) {
-			slot = i;
-			break;
-		}
-	}
-	if (slot < 0) {
+	if (badge_count >= BADGE_POOL) {
 		return glyph; // pool exhausted: fall back to the plain glyph
+	}
+	badge_t *b = calloc(1, sizeof(*b));
+	if (!b) {
+		return glyph;
 	}
 	size_t bytes = (size_t)size * size * 4;
 	uint8_t *buf = malloc(bytes);
 	if (!buf) {
+		free(b);
 		return glyph;
 	}
 	render_badge(buf, size, tint, tinted, glyph);
 
-	badge_t *b = &badges[slot];
 	b->glyph = glyph;
 	b->size = size;
 	b->color = key;
 	b->buf = buf;
-	memset(&b->dsc, 0, sizeof(b->dsc));
 	b->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
 	b->dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
 	b->dsc.header.w = size;
@@ -241,6 +241,7 @@ const lv_image_dsc_t *glass_icon_badge(const lv_image_dsc_t *glyph, int size, lv
 	b->dsc.data = buf;
 	b->dsc.data_size = bytes;
 	b->used = true;
+	badges[badge_count++] = b;
 	return &b->dsc;
 }
 
@@ -248,22 +249,26 @@ const lv_image_dsc_t *glass_icon_badge_resized(const lv_image_dsc_t *maybe_badge
 	if (!maybe_badge || size < 3) {
 		return NULL;
 	}
-	for (int i = 0; i < BADGE_POOL; i++) {
-		if (badges[i].used && &badges[i].dsc == maybe_badge) {
-			lv_color_t c = {(uint8_t)(badges[i].color & 0xFF),
-							(uint8_t)((badges[i].color >> 8) & 0xFF),
-							(uint8_t)((badges[i].color >> 16) & 0xFF)};
-			return glass_icon_badge(badges[i].glyph, size, c);
+	for (int i = 0; i < badge_count; i++) {
+		badge_t *b = badges[i];
+		if (b && b->used && &b->dsc == maybe_badge) {
+			lv_color_t c = {(uint8_t)(b->color & 0xFF),
+							(uint8_t)((b->color >> 8) & 0xFF),
+							(uint8_t)((b->color >> 16) & 0xFF)};
+			return glass_icon_badge(b->glyph, size, c);
 		}
 	}
 	return NULL;
 }
 
 void glass_icons_clear(void) {
-	for (int i = 0; i < BADGE_POOL; i++) {
-		if (badges[i].used) {
-			free(badges[i].buf);
-			memset(&badges[i], 0, sizeof(badges[i]));
+	for (int i = 0; i < badge_count; i++) {
+		badge_t *b = badges[i];
+		if (b) {
+			free(b->buf);
+			free(b);
+			badges[i] = NULL;
 		}
 	}
+	badge_count = 0;
 }

@@ -951,6 +951,8 @@ static void ensure_dbus(void) {
 	// A stale pid file stops dbus-daemon from starting at all, and it is stale
 	// exactly when nothing is running -- which is what was just established.
 	unlink("/var/run/messagebus.pid");
+	mkdir("/var/run/dbus", 0755);
+	mkdir("/tmp/dbus", 0755);
 	mkdir("/var/lib/dbus", 0755);
 
 	char id[64];

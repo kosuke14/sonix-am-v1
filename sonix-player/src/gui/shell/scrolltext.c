@@ -106,13 +106,15 @@ static int32_t text_width(lv_obj_t *label, const char *text) {
 // not be written from inside a draw.
 //
 // The mask is centred on the object, so it has to be exactly the label's size.
-// Masks are built on demand and never freed: a label's style holds the pointer,
-// and freeing one still in use would fault at the next redraw. The cache simply
-// stops handing out fades once it is full.
+// Masks are built on demand and a label's style holds the pointer; an entry is
+// only ever dropped once no live label refers to it, and the cache is bounded
+// both by slot count and by total bytes so pages with many label sizes cannot
+// leave an unbounded pile of A8 masks behind.
 // ---------------------------------------------------------------------------
 
 #define FADE_EDGE_PX 24
 #define FADE_CACHE_MAX 32
+#define FADE_CACHE_BUDGET (256u * 1024u)
 #define FADE_LABELS_MAX 256
 #define FADE_POLL_MS 80
 
@@ -122,11 +124,77 @@ typedef struct {
 	int32_t w, h;
 	lv_image_dsc_t both;
 	lv_image_dsc_t tail;
+	size_t bytes;
+	uint32_t last_use;
 	bool ready;
 } fade_masks_t;
 
+// The labels a mask has been worked out for, and which pair it is.
+typedef struct {
+	lv_obj_t *label;
+	const fade_masks_t *masks; // NULL while the text fits
+	bool active;				// when false, overflowing text is dotted, not scrolled
+} fade_label_t;
+
 static fade_masks_t fade_cache[FADE_CACHE_MAX];
-static int fade_cache_used;
+static size_t fade_cache_bytes;
+static uint32_t fade_cache_clock;
+static fade_label_t fade_labels[FADE_LABELS_MAX];
+static int fade_label_count;
+static lv_timer_t *fade_timer;
+
+static bool fade_mask_referenced(const fade_masks_t *m) {
+	for (int i = 0; i < fade_label_count; i++) {
+		if (fade_labels[i].masks == m) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void fade_cache_release(fade_masks_t *entry) {
+	if (!entry || !entry->ready) {
+		return;
+	}
+	free((void *)entry->tail.data);
+	free((void *)entry->both.data);
+	if (fade_cache_bytes >= entry->bytes) {
+		fade_cache_bytes -= entry->bytes;
+	} else {
+		fade_cache_bytes = 0;
+	}
+	memset(entry, 0, sizeof(*entry));
+}
+
+// Finds an unused slot, evicting the least-recently used mask that no live
+// label refers to when the cache is full or over budget.
+static fade_masks_t *fade_cache_take(size_t need) {
+	for (;;) {
+		int used = 0;
+		fade_masks_t *oldest = NULL;
+		for (int i = 0; i < FADE_CACHE_MAX; i++) {
+			fade_masks_t *entry = &fade_cache[i];
+			if (!entry->ready) {
+				continue;
+			}
+			used++;
+			if (!fade_mask_referenced(entry) && (!oldest || entry->last_use < oldest->last_use)) {
+				oldest = entry;
+			}
+		}
+		if (used < FADE_CACHE_MAX && fade_cache_bytes + need <= FADE_CACHE_BUDGET) {
+			for (int i = 0; i < FADE_CACHE_MAX; i++) {
+				if (!fade_cache[i].ready) {
+					return &fade_cache[i];
+				}
+			}
+		}
+		if (!oldest) {
+			return NULL;
+		}
+		fade_cache_release(oldest);
+	}
+}
 
 // Fills one A8 image of w x h whose rows are all `row`.
 static bool fill_mask(lv_image_dsc_t *dsc, const uint8_t *row, int32_t w, int32_t h) {
@@ -156,12 +224,20 @@ static const fade_masks_t *fade_masks(int32_t w, int32_t h) {
 		return NULL;
 	}
 
-	for (int i = 0; i < fade_cache_used; i++) {
-		if (fade_cache[i].w == w && fade_cache[i].h == h) {
-			return &fade_cache[i];
+	for (int i = 0; i < FADE_CACHE_MAX; i++) {
+		fade_masks_t *entry = &fade_cache[i];
+		if (entry->ready && entry->w == w && entry->h == h) {
+			entry->last_use = ++fade_cache_clock;
+			return entry;
 		}
 	}
-	if (fade_cache_used >= FADE_CACHE_MAX) {
+
+	size_t need = (size_t)w * (size_t)h * 2u;
+	if (need > FADE_CACHE_BUDGET) {
+		return NULL;
+	}
+	fade_masks_t *entry = fade_cache_take(need);
+	if (!entry) {
 		return NULL;
 	}
 
@@ -174,7 +250,6 @@ static const fade_masks_t *fade_masks(int32_t w, int32_t h) {
 	for (int32_t x = 0; x < w; x++) {
 		row[x] = (uint8_t)(x >= w - FADE_EDGE_PX ? ((w - 1 - x) * 255) / FADE_EDGE_PX : 255);
 	}
-	fade_masks_t *entry = &fade_cache[fade_cache_used];
 	bool ok = fill_mask(&entry->tail, row, w, h);
 
 	// Then the left one on top of it, for the moving mask.
@@ -186,27 +261,19 @@ static const fade_masks_t *fade_masks(int32_t w, int32_t h) {
 
 	if (!ok) {
 		free((void *)entry->tail.data);
+		free((void *)entry->both.data);
 		memset(entry, 0, sizeof(*entry));
 		return NULL;
 	}
 
 	entry->w = w;
 	entry->h = h;
+	entry->bytes = need;
+	entry->last_use = ++fade_cache_clock;
 	entry->ready = true;
-	fade_cache_used++;
+	fade_cache_bytes += need;
 	return entry;
 }
-
-// The labels a mask has been worked out for, and which pair it is.
-typedef struct {
-	lv_obj_t *label;
-	const fade_masks_t *masks; // NULL while the text fits
-	bool active;				// when false, overflowing text is dotted, not scrolled
-} fade_label_t;
-
-static fade_label_t fade_labels[FADE_LABELS_MAX];
-static int fade_label_count;
-static lv_timer_t *fade_timer;
 
 static fade_label_t *fade_find(lv_obj_t *label) {
 	for (int i = 0; i < fade_label_count; i++) {

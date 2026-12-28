@@ -174,9 +174,17 @@ bool switcher_history_contains(lv_obj_t *screen) {
 	return false;
 }
 
+#define PAGE_TRANSITION_FADE_ONLY 0
+#define PAGE_TRANSITION_FORWARD 1
+#define PAGE_TRANSITION_BACK (-1)
+
 static void load_screen(lv_obj_t *target_screen);
+static void load_screen_mode(lv_obj_t *target_screen, int direction);
 static void load_screen_instant(lv_obj_t *target_screen);
 static bool page_transition_suppressed;
+static bool page_transition_fade_only_pending;
+
+void switcher_transition_fade_only_next(void) { page_transition_fade_only_pending = true; }
 
 // The mark is one of LVGL's four free per-object bits, so it costs nothing per
 // page and survives everything short of the body being deleted.
@@ -224,15 +232,21 @@ void screen_history_reset(void) {
 void switch_screen_no_history(lv_obj_t *target_screen) { load_screen(target_screen); }
 
 // Return to a visited screen, dropping it and newer pages from history so its
-// next back action reaches the page that originally opened it.
+// next back action reaches the page that originally opened it. A return that
+// skips more than one page is a multi-page jump and cross-fades only.
 void switch_screen_return_to(lv_obj_t *target_screen) {
+	int skipped = 0;
 	for (int i = screen_history_len - 1; i >= 0; i--) {
 		if (screen_history[i] == target_screen) {
+			skipped = screen_history_len - 1 - i;
 			screen_history_len = i;
 			break;
 		}
 	}
-	load_screen(target_screen);
+	if (skipped > 1) {
+		switcher_transition_fade_only_next();
+	}
+	load_screen_mode(target_screen, PAGE_TRANSITION_BACK);
 }
 
 // The page (queue, details, the music settings...) that was opened from the
@@ -613,10 +627,16 @@ void switch_screen(lv_obj_t *target_screen) {
 	}
 
 	lv_obj_t *current = lv_screen_active();
+	bool stepping_back = false;
 
 	if (target_screen == main_menu_screen) {
 		screen_history_len = 0; // the menu is the root; nothing above it
 		player_return_screen = NULL;
+		if (current && current != target_screen) {
+			// Home from anywhere, however deep: one action that may skip
+			// several pages, so it cross-fades rather than sliding one step.
+			switcher_transition_fade_only_next();
+		}
 	} else if (current && current != target_screen) {
 		// Returning to the page just arrived from is a step back, not a step
 		// forward: the history is shortened rather than extended.
@@ -627,6 +647,7 @@ void switch_screen(lv_obj_t *target_screen) {
 		// password of a network already connected to.
 		if (screen_history_len > 0 && screen_history[screen_history_len - 1] == target_screen) {
 			screen_history_len--;
+			stepping_back = true;
 		} else {
 			history_push(current);
 			// A step into a page starts it from the top; only the way back
@@ -637,7 +658,7 @@ void switch_screen(lv_obj_t *target_screen) {
 		}
 	}
 
-	load_screen(target_screen);
+	load_screen_mode(target_screen, stepping_back ? PAGE_TRANSITION_BACK : PAGE_TRANSITION_FORWARD);
 }
 
 // A page with its own close button up -- a full-screen dialog drawn on the page
@@ -653,14 +674,24 @@ static bool page_has_no_chevron(lv_obj_t *screen) {
 }
 
 // The general page transition: the page being left is kept as one snapshot on
-// the top layer while the destination loads underneath, then the snapshot fades
-// out with the same ease-in opacity cross-fade the back transition uses. Tile
-// transitions, swipe-back and the player sheet have motion of their own and
-// are left to it.
+// the top layer while the destination loads underneath. A forward step eases
+// the old page out to the left while the new page eases in from the right; a
+// back step runs the same motion the other way. The snapshot also fades out
+// over the same interval, keeping the old cross-fade. Tile transitions,
+// swipe-back and the player sheet have motion of their own and are left to it.
+// Jumps that move more than one page in a single action (the control centre's
+// long-press page links, Home, a multi-level return) keep only the fade.
 #define PAGE_TRANSITION_MS 280
+#define PAGE_TRANSITION_PROGRESS_MAX 1024
 
 static lv_obj_t *page_transition_overlay;
 static lv_draw_buf_t *page_transition_snapshot;
+static lv_obj_t *page_transition_new_screen;
+static int32_t page_transition_width;
+static int32_t page_transition_slide_dir;
+static lv_color_t page_transition_bottom_color;
+static lv_opa_t page_transition_bottom_opa;
+static bool page_transition_bottom_saved;
 
 static void page_transition_swallow_cb(lv_event_t *e) { (void)e; }
 
@@ -668,18 +699,77 @@ static void page_transition_fade_exec_cb(void *var, int32_t value) {
 	lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
 }
 
+static void page_transition_slide_exec_cb(void *var, int32_t value) {
+	lv_obj_t *overlay = (lv_obj_t *)var;
+	if (overlay != page_transition_overlay || page_transition_slide_dir == 0) {
+		return;
+	}
+	if (value < 0) {
+		value = 0;
+	} else if (value > PAGE_TRANSITION_PROGRESS_MAX) {
+		value = PAGE_TRANSITION_PROGRESS_MAX;
+	}
+	int32_t distance = (page_transition_width * value) / PAGE_TRANSITION_PROGRESS_MAX;
+	int32_t dir = page_transition_slide_dir;
+	lv_obj_set_x(overlay, -dir * distance);
+	if (page_transition_new_screen && lv_obj_is_in_widget_tree(page_transition_new_screen)) {
+		lv_obj_set_x(page_transition_new_screen, dir * (page_transition_width - distance));
+	}
+}
+
+static void page_transition_bottom_prepare(void) {
+	if (page_transition_bottom_saved) {
+		return;
+	}
+	lv_obj_t *bottom = lv_layer_bottom();
+	if (!bottom) {
+		return;
+	}
+	page_transition_bottom_saved = true;
+	page_transition_bottom_color = lv_obj_get_style_bg_color(bottom, LV_PART_MAIN);
+	page_transition_bottom_opa = lv_obj_get_style_bg_opa(bottom, LV_PART_MAIN);
+	// Behind the moving pages there must be the page colour, not whatever the
+	// framebuffer held before; the snapshot's fade then blends into it.
+	lv_obj_set_style_bg_color(bottom, theme()->screen_bg, 0);
+	lv_obj_set_style_bg_opa(bottom, LV_OPA_COVER, 0);
+}
+
+static void page_transition_bottom_restore(void) {
+	if (!page_transition_bottom_saved) {
+		return;
+	}
+	page_transition_bottom_saved = false;
+	lv_obj_t *bottom = lv_layer_bottom();
+	if (bottom) {
+		lv_obj_set_style_bg_color(bottom, page_transition_bottom_color, 0);
+		lv_obj_set_style_bg_opa(bottom, page_transition_bottom_opa, 0);
+	}
+}
+
+static void page_transition_reset_screen(void) {
+	if (page_transition_new_screen && lv_obj_is_in_widget_tree(page_transition_new_screen)) {
+		lv_obj_set_x(page_transition_new_screen, 0);
+	}
+	page_transition_new_screen = NULL;
+	page_transition_width = 0;
+	page_transition_slide_dir = 0;
+}
+
 static void page_transition_clear(void) {
 	lv_obj_t *overlay = page_transition_overlay;
 	lv_draw_buf_t *snapshot = page_transition_snapshot;
 	page_transition_overlay = NULL;
 	page_transition_snapshot = NULL;
+	page_transition_reset_screen();
 	if (overlay) {
+		lv_anim_delete(overlay, page_transition_slide_exec_cb);
 		lv_anim_delete(overlay, page_transition_fade_exec_cb);
 		lv_obj_delete(overlay);
 	}
 	if (snapshot) {
 		lv_draw_buf_destroy(snapshot);
 	}
+	page_transition_bottom_restore();
 }
 
 static void page_transition_done_cb(lv_anim_t *a) {
@@ -690,10 +780,12 @@ static void page_transition_done_cb(lv_anim_t *a) {
 	lv_draw_buf_t *snapshot = page_transition_snapshot;
 	page_transition_overlay = NULL;
 	page_transition_snapshot = NULL;
+	page_transition_reset_screen();
 	lv_obj_delete(overlay);
 	if (snapshot) {
 		lv_draw_buf_destroy(snapshot);
 	}
+	page_transition_bottom_restore();
 }
 
 static bool page_transition_allowed(void) {
@@ -720,7 +812,11 @@ static void load_screen_instant(lv_obj_t *target_screen) {
 	page_transition_suppressed = previous;
 }
 
-static void load_screen(lv_obj_t *target_screen) {
+static void load_screen(lv_obj_t *target_screen) { load_screen_mode(target_screen, PAGE_TRANSITION_FORWARD); }
+
+static void load_screen_mode(lv_obj_t *target_screen, int direction) {
+	bool fade_only = page_transition_fade_only_pending;
+	page_transition_fade_only_pending = false;
 	// Every page keeps the status bar. The player is not a page -- it slides
 	// over the top of one -- so nothing here has to make room for it.
 	topbar_set_hidden(false);
@@ -757,6 +853,14 @@ static void load_screen(lv_obj_t *target_screen) {
 	bool animate = current_screen && target_screen && current_screen != target_screen &&
 				   !page_transition_suppressed && page_transition_allowed();
 	page_transition_clear();
+	int slide_dir = fade_only ? PAGE_TRANSITION_FADE_ONLY : direction;
+	if (slide_dir != PAGE_TRANSITION_FADE_ONLY) {
+		lv_display_t *disp = lv_display_get_default();
+		int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 0;
+		if (w <= 0) {
+			slide_dir = PAGE_TRANSITION_FADE_ONLY;
+		}
+	}
 	lv_draw_buf_t *snapshot = NULL;
 	lv_obj_t *overlay = NULL;
 	if (animate) {
@@ -784,6 +888,38 @@ static void load_screen(lv_obj_t *target_screen) {
 
 	lv_screen_load(target_screen);
 	if (!overlay || page_transition_overlay != overlay) {
+		return;
+	}
+
+	if (slide_dir != PAGE_TRANSITION_FADE_ONLY) {
+		lv_display_t *disp = lv_display_get_default();
+		page_transition_width = disp ? lv_display_get_horizontal_resolution(disp) : 0;
+		page_transition_slide_dir = slide_dir;
+		page_transition_new_screen = target_screen;
+		page_transition_bottom_prepare();
+		// lv_screen_load() resets the screen's position, so the starting
+		// offset is applied here, before the first animation frame is drawn.
+		lv_obj_set_x(target_screen, slide_dir * page_transition_width);
+		page_transition_slide_exec_cb(overlay, 0);
+
+		lv_anim_t slide;
+		lv_anim_init(&slide);
+		lv_anim_set_var(&slide, overlay);
+		lv_anim_set_exec_cb(&slide, page_transition_slide_exec_cb);
+		lv_anim_set_values(&slide, 0, PAGE_TRANSITION_PROGRESS_MAX);
+		lv_anim_set_duration(&slide, PAGE_TRANSITION_MS);
+		lv_anim_set_path_cb(&slide, lv_anim_path_ease_out);
+		lv_anim_set_completed_cb(&slide, page_transition_done_cb);
+		lv_anim_start(&slide);
+
+		lv_anim_t fade;
+		lv_anim_init(&fade);
+		lv_anim_set_var(&fade, overlay);
+		lv_anim_set_exec_cb(&fade, page_transition_fade_exec_cb);
+		lv_anim_set_values(&fade, LV_OPA_COVER, LV_OPA_TRANSP);
+		lv_anim_set_duration(&fade, PAGE_TRANSITION_MS);
+		lv_anim_set_path_cb(&fade, lv_anim_path_ease_in);
+		lv_anim_start(&fade);
 		return;
 	}
 
@@ -935,7 +1071,7 @@ void back_btn_cb(lv_event_t *e) {
 	    gridpage_transition_back(lv_screen_active(), previous, back_transition_show_cb, previous)) {
 		return;
 	}
-	load_screen(previous);
+	load_screen_mode(previous, PAGE_TRANSITION_BACK);
 }
 
 void switch_screen_cb(lv_event_t *e) {
@@ -1088,5 +1224,6 @@ void switcher_navigate_back(void) { back_btn_cb(NULL); }
 void switcher_navigate_home(void) {
 	if (player_sheet_is_open()) player_sheet_close(true);
 	screen_history_reset();
+	switcher_transition_fade_only_next();
 	switch_screen_no_history(main_menu_screen);
 }

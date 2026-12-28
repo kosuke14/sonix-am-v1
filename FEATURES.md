@@ -520,18 +520,27 @@ a self-signed certificate), and HLS.
 
 - Tapping a tile in Home, Streaming or More expands a rounded card from the
   tile to fill the panel, then reveals the destination.
-- Going back with the chevron or the Back key cross-fades on pages opened that
-  way: the previous page loads underneath a snapshot of the page being left,
-  which fades out with an ease-in curve so the opacity of the returning page is
-  composited over the transition. Swipe-back keeps its own slide gesture.
-- Every other page change without an animation of its own uses the same opacity
-  composition: the page being left stays above as a snapshot and fades out with
-  ease-in while the destination is already loaded underneath.
+- Going back with the chevron or the Back key on pages opened by a tile
+  transition cross-fades back over the previous page; swipe-back keeps its own
+  slide gesture.
+- Every other page change eases the old page out to the left while the new one
+  eases in from the right (both with ease-out motion), simultaneously with the
+  opacity cross-fade. Going back with the chevron, the Back key or a return to
+  the previous page runs the same motion in reverse: the old page moves right
+  and the previous page enters from the left. Jumps that move more than one
+  page in one action — control-centre long-press links, Home, and multi-level
+  returns — use the opacity composition only, with no horizontal slide.
 - Shared confirmation and notice prompts grow from half size at the centre
   while fading in with easing, and reverse the same animation when closing;
   their action runs after the card is gone.
 - **Settings → Appearance → UI animations** turns these page, tile, return and
   prompt animations off for instant transitions. On by default.
+- **Touch ripple** - pressing any button, row, tile, pill, switch or other
+  pressable control shows a short accent-coloured ripple expanding and fading
+  from the touch point, clipped to the control's rounded bounds. Screens and
+  full-page gesture ground are skipped. **Settings → Appearance → Touch ripple**
+  turns it off independently (on by default); UI animations off also disables
+  it.
 
 ## Games
 
@@ -597,7 +606,8 @@ a self-signed certificate), and HLS.
 - **Appearance → Main menu icons only** - optionally hide the six main-menu tile labels and show larger, centered icons. Dedicated native-pixel art avoids stretching small toolbar glyphs or repeatedly filtering the colored illustrations. Applies immediately in every theme and is saved across restarts; other menus, the status bar and the now-playing strip are unchanged. Off by default.
 - **Appearance → Stock gestures** - moves the two sheets to the edges the original firmware pulls them from: Cover Flow down from the top edge of any page, and the control centre up from the bottom of the screen. Off by default, which keeps this player's own arrangement — the control centre pulled down from the status bar, Cover Flow pulled up from the bottom of the main menu — so an update never moves a gesture that is already in the fingers. Both sheets pick the new edges up at the next pull, with no restart; the grip each one is dragged out by moves with them, and the second page of control-centre buttons is turned to the same way in both arrangements, by a swipe or a tap on the dots under the slider.
 - **Appearance → Swipe up to go home** - enables or disables the upward swipe on non-scrolling screens that returns straight to the home screen. On by default, and saved across restarts.
-- **Appearance → UI animations** - controls the tile-to-page transitions, the return cross-fade and the prompt card's scale-and-fade animation. On by default; off makes every screen change and prompt appear immediately.
+- **Appearance → UI animations** - controls the tile-to-page transitions, the slide-and-cross-fade page changes, the return motion, the touch ripple and the prompt card's scale-and-fade animation. On by default; off makes every screen change, prompt and press instant.
+- **Appearance → Touch ripple** - shows or hides the ripple that expands and fades from the pressed point on buttons, rows, tiles, pills, switches and other pressable controls. On by default, independent of the other animation options.
 - **Appearance → Boot screen** - the picture the next power-on opens with: Retrospace (the default), Space, Travelling in space, Stock, the firmware's own light and dark pictures, or **Custom**, one of your own. The choice is written to the flash marker the boot script reads, so it takes effect at the next boot.
   > **Custom** is a JPEG or PNG from the `Bootlogo` folder in the root of the card, picked from the list under **Custom bootlogo** on the same page. Any size will do: it is scaled to fill the panel and cropped where it overflows, so a landscape photograph boots as a full-screen picture rather than a band between two black bars. The chosen picture is copied into the player, which is why it still boots with the card out — and why a change to the file on the card means choosing it again.
 - **Appearance → Boot brightness** - how bright the panel is while that picture is on it, 5% to 100% in five-percent steps. 60% is the stock level and the default, so an update looks exactly as it did before. The choice joins the boot picture in the flash marker the boot script reads: the splash is drawn before the config file is mounted, and the script applies this level after its own backlight write, on the way out. It takes effect at the next power-on; the brightness sliders in the control centre and Screen take over as soon as the player starts.

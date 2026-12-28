@@ -80,7 +80,7 @@ include $(CURDIR)/lvgl-patch.mk
 #                               format attribute, which puts the check back.
 #                               tests/ `make printf-flag` fails if any of
 #                               this goes.
-CFLAGS = -O3 -g -Wall -fno-builtin-printf -fno-builtin-__printf_chk -MMD -MP -D_FILE_OFFSET_BITS=64 -I. -I$(LVGL_DIR) -DLV_CONF_INCLUDE_SIMPLE=1 -DGB_CORE=1
+CFLAGS = -O3 -g -Wall -fno-builtin-printf -fno-builtin-__printf_chk -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -MMD -MP -D_FILE_OFFSET_BITS=64 -I. -I$(LVGL_DIR) -DLV_CONF_INCLUDE_SIMPLE=1 -DGB_CORE=1
 
 # The InnerTube key YouTube Music's requests carry. Not committed: it belongs to
 # Google rather than to this repository. Three ways in: the environment or the
@@ -175,7 +175,7 @@ TARGET_CFLAGS += -DSONIX_HAVE_OPENJOC=1
 OPENJOC_LDFLAGS = $(OPENJOC_LIB) -Wl,--gc-sections
 endif
 
-TARGET_LDFLAGS = $(OPENJOC_LDFLAGS) $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) \
+TARGET_LDFLAGS = -Wl,--gc-sections $(OPENJOC_LDFLAGS) $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) \
 				 -lpthread -lm -ldl -lasound $(GB_LDFLAGS)
 
 # FreeType for the target, built static: the rootfs has no libfreetype.so. The

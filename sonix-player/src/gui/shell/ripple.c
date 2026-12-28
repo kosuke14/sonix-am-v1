@@ -1,0 +1,319 @@
+#include "ripple.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "lvgl/lvgl.h"
+#include "lvgl/src/misc/lv_area_private.h"
+
+#include "src/gui/shell/theme.h"
+#include "src/system/core/config.h"
+
+// The ripple is two objects and one animation, all born on the press and gone
+// by the end. The wrapper has the pressed control's bounds and rounded corner,
+// clips its child, and sits on the top layer so it is never covered by the
+// page it belongs to; the child is the expanding, fading circle. No snapshot,
+// no layer and no persistent buffer is involved.
+
+#define RIPPLE_ANIM_MS 320
+#define RIPPLE_PROGRESS_MAX 1024
+#define RIPPLE_PEAK_OPA 64
+#define RIPPLE_FADE_IN 96
+
+static bool ripple_hooked;
+static lv_obj_t *ripple_wrap;
+static lv_obj_t *ripple_dot;
+static int32_t ripple_cx;
+static int32_t ripple_cy;
+static int32_t ripple_max_r;
+
+static int32_t ripple_isqrt(int32_t n) {
+	if (n <= 0) {
+		return 0;
+	}
+	int32_t x = n;
+	int32_t y = (x + 1) / 2;
+	while (y < x) {
+		x = y;
+		y = (x + n / x) / 2;
+	}
+	return x;
+}
+
+static bool ripple_enabled(void) {
+	return config_get_bool("ui", "ripple", true) && config_get_bool("ui", "animations", true);
+}
+
+static void ripple_exec_cb(void *var, int32_t value) {
+	if (!ripple_dot || var != ripple_dot) {
+		return;
+	}
+	if (value < 0) {
+		value = 0;
+	} else if (value > RIPPLE_PROGRESS_MAX) {
+		value = RIPPLE_PROGRESS_MAX;
+	}
+
+	// Fast start, soft landing: easeOutQuart in fixed point, matching the
+	// panel's other transitions.
+	uint64_t inv = (uint64_t)(RIPPLE_PROGRESS_MAX - value);
+	uint64_t inv2 = inv * inv;
+	uint64_t inv4 = inv2 * inv2;
+	int32_t eased = (int32_t)((((uint64_t)1 << 40) - inv4) >> 30);
+	int32_t r = (ripple_max_r * eased) / RIPPLE_PROGRESS_MAX;
+	if (r < 1) {
+		r = 1;
+	}
+	int32_t diameter = r * 2;
+	lv_obj_set_size(ripple_dot, diameter, diameter);
+	lv_obj_set_pos(ripple_dot, ripple_cx - r, ripple_cy - r);
+
+	// Appear in the first few frames, then fade out over the rest of the
+	// expansion. The rest state is fully transparent, so the final frame is
+	// already invisible before the object is removed.
+	lv_opa_t opa;
+	if (value < RIPPLE_FADE_IN) {
+		opa = (lv_opa_t)((RIPPLE_PEAK_OPA * value) / RIPPLE_FADE_IN);
+	} else {
+		opa = (lv_opa_t)((RIPPLE_PEAK_OPA * (RIPPLE_PROGRESS_MAX - value)) /
+						 (RIPPLE_PROGRESS_MAX - RIPPLE_FADE_IN));
+	}
+	lv_obj_set_style_bg_opa(ripple_dot, opa, 0);
+}
+
+static void ripple_clear(void) {
+	lv_obj_t *wrap = ripple_wrap;
+	lv_obj_t *dot = ripple_dot;
+	ripple_wrap = NULL;
+	ripple_dot = NULL;
+	if (dot) {
+		lv_anim_delete(dot, ripple_exec_cb);
+	}
+	if (wrap) {
+		lv_obj_delete(wrap);
+	}
+}
+
+static void ripple_done_cb(lv_anim_t *a) {
+	if (!ripple_dot || a->var != ripple_dot) {
+		return;
+	}
+	lv_obj_t *wrap = ripple_wrap;
+	ripple_wrap = NULL;
+	ripple_dot = NULL;
+	if (wrap) {
+		lv_obj_delete(wrap);
+	}
+}
+
+static bool ripple_target_ok(lv_obj_t *target) {
+	if (!target || lv_obj_is_hidden(target)) {
+		return false;
+	}
+	if (lv_obj_has_state(target, LV_STATE_DISABLED)) {
+		return false;
+	}
+	if (!lv_obj_is_clickable(target)) {
+		return false;
+	}
+	// Screens and layers are not controls. A screen has no parent; the layers
+	// themselves are their own children of the display.
+	if (!lv_obj_get_parent(target) || target == lv_screen_active() || target == lv_layer_top() ||
+		target == lv_layer_bottom() || target == lv_layer_sys()) {
+		return false;
+	}
+	for (lv_obj_t *obj = lv_obj_get_parent(target); obj; obj = lv_obj_get_parent(obj)) {
+		if (lv_obj_has_state(obj, LV_STATE_DISABLED)) {
+			return false;
+		}
+	}
+
+	lv_area_t area;
+	lv_obj_get_coords(target, &area);
+	int32_t w = lv_area_get_width(&area);
+	int32_t h = lv_area_get_height(&area);
+	lv_display_t *disp = lv_display_get_default();
+	int32_t sw = disp ? lv_display_get_horizontal_resolution(disp) : 0;
+	int32_t sh = disp ? lv_display_get_vertical_resolution(disp) : 0;
+	if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) {
+		return false;
+	}
+	// A page body, a scroll view, a dimming veil or a sheet card is clickable
+	// only so gestures can start on its empty ground. Its text and controls
+	// are the controls; the ground itself should not flash a full-screen
+	// ripple. Real rows and buttons are full width but far shorter.
+	if (w >= sw * 9 / 10 && h >= sh * 3 / 5) {
+		return false;
+	}
+	// An object with no visible area or fully transparent styling is not a
+	// control the user can see.
+	if (lv_obj_get_style_opa(target, LV_PART_MAIN) <= LV_OPA_MIN) {
+		return false;
+	}
+	return true;
+}
+
+static lv_color_t ripple_color_for(lv_obj_t *target) {
+	lv_color_t bg = theme()->screen_bg;
+	for (lv_obj_t *obj = target; obj; obj = lv_obj_get_parent(obj)) {
+		lv_opa_t opa = lv_obj_get_style_bg_opa(obj, LV_PART_MAIN);
+		if (opa > LV_OPA_MIN) {
+			lv_color_t c = lv_obj_get_style_bg_color(obj, LV_PART_MAIN);
+			bg = lv_color_mix(c, bg, opa);
+			if (opa >= LV_OPA_MAX) {
+				break;
+			}
+		}
+		if (obj == lv_screen_active()) {
+			break;
+		}
+	}
+
+	lv_color_t accent = theme()->accent;
+	int la = (int)lv_color_luminance(accent);
+	int lb = (int)lv_color_luminance(bg);
+	int diff = la > lb ? la - lb : lb - la;
+	if (diff < 32) {
+		// Accent-on-accent (a selected pill or an active quick button) would
+		// vanish. Borrow the control's own contrasting ink instead.
+		lv_color_t ink = lv_obj_get_style_text_color(target, LV_PART_MAIN);
+		int li = (int)lv_color_luminance(ink);
+		int di = li > lb ? li - lb : lb - li;
+		if (di >= 32) {
+			return ink;
+		}
+		return theme()->dark ? lv_color_white() : lv_color_black();
+	}
+	return accent;
+}
+
+static void ripple_indev_cb(lv_event_t *e) {
+	if (lv_event_get_code(e) != LV_EVENT_PRESSED || !ripple_enabled()) {
+		return;
+	}
+	lv_indev_t *indev = lv_indev_active();
+	if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) {
+		return;
+	}
+	lv_obj_t *target = (lv_obj_t *)lv_event_get_param(e);
+	if (!ripple_target_ok(target)) {
+		return;
+	}
+
+	lv_display_t *disp = lv_display_get_default();
+	if (!disp) {
+		return;
+	}
+	int32_t sw = lv_display_get_horizontal_resolution(disp);
+	int32_t sh = lv_display_get_vertical_resolution(disp);
+
+	lv_area_t area;
+	lv_obj_get_coords(target, &area);
+	// Clip to the screen and to every ancestor that clips its children, so a
+	// row half scrolled under a header ripples only where it is visible.
+	lv_area_t visible = area;
+	for (lv_obj_t *anc = target; anc; anc = lv_obj_get_parent(anc)) {
+		if (!lv_obj_is_overflow_visible(anc)) {
+			lv_area_t ac;
+			lv_obj_get_coords(anc, &ac);
+			lv_area_intersect(&visible, &visible, &ac);
+		}
+		if (anc == lv_screen_active() || !lv_obj_get_parent(anc)) {
+			break;
+		}
+	}
+	lv_area_t screen = {0, 0, sw - 1, sh - 1};
+	lv_area_intersect(&visible, &visible, &screen);
+	int32_t vw = lv_area_get_width(&visible);
+	int32_t vh = lv_area_get_height(&visible);
+	if (vw <= 0 || vh <= 0) {
+		return;
+	}
+
+	lv_point_t p;
+	lv_indev_get_point(indev, &p);
+	if (!lv_area_is_point_on(&visible, &p, 0)) {
+		return;
+	}
+
+	int32_t radius = lv_obj_get_style_radius(target, LV_PART_MAIN);
+	if (radius < 0) {
+		radius = 0;
+	}
+	int32_t rmax = LV_MIN(vw, vh) / 2;
+	if (radius == LV_RADIUS_CIRCLE || radius > rmax) {
+		radius = rmax;
+	}
+
+	ripple_clear();
+	lv_obj_t *wrap = lv_obj_create(lv_layer_top());
+	if (!wrap) {
+		return;
+	}
+	lv_obj_remove_style_all(wrap);
+	lv_obj_set_pos(wrap, visible.x1, visible.y1);
+	lv_obj_set_size(wrap, vw, vh);
+	lv_obj_set_style_bg_opa(wrap, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_border_width(wrap, 0, 0);
+	lv_obj_set_style_radius(wrap, radius, 0);
+	lv_obj_set_style_clip_corner(wrap, radius > 0, 0);
+	lv_obj_set_ignore_layout(wrap, true);
+	lv_obj_set_scrollable(wrap, false);
+	lv_obj_set_clickable(wrap, false);
+
+	lv_obj_t *dot = lv_obj_create(wrap);
+	if (!dot) {
+		lv_obj_delete(wrap);
+		return;
+	}
+	lv_obj_remove_style_all(dot);
+	lv_obj_set_style_bg_color(dot, ripple_color_for(target), 0);
+	lv_obj_set_style_bg_opa(dot, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_border_width(dot, 0, 0);
+	lv_obj_set_ignore_layout(dot, true);
+	lv_obj_set_scrollable(dot, false);
+	lv_obj_set_clickable(dot, false);
+
+	ripple_wrap = wrap;
+	ripple_dot = dot;
+	ripple_cx = p.x - visible.x1;
+	ripple_cy = p.y - visible.y1;
+	// Cover the furthest corner from the touch point, so the last frame fills
+	// the whole pressed control.
+	int32_t dx1 = ripple_cx;
+	int32_t dx2 = vw - 1 - ripple_cx;
+	int32_t dy1 = ripple_cy;
+	int32_t dy2 = vh - 1 - ripple_cy;
+	int32_t ddx = LV_MAX(dx1, dx2);
+	int32_t ddy = LV_MAX(dy1, dy2);
+	ripple_max_r = ripple_isqrt(ddx * ddx + ddy * ddy) + 1;
+	if (ripple_max_r < 8) {
+		ripple_max_r = 8;
+	}
+
+	ripple_exec_cb(dot, 0);
+	lv_obj_move_foreground(wrap);
+
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, dot);
+	lv_anim_set_exec_cb(&a, ripple_exec_cb);
+	lv_anim_set_values(&a, 0, RIPPLE_PROGRESS_MAX);
+	lv_anim_set_duration(&a, RIPPLE_ANIM_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_linear);
+	lv_anim_set_completed_cb(&a, ripple_done_cb);
+	lv_anim_start(&a);
+}
+
+void ripple_init(void) {
+	if (ripple_hooked) {
+		return;
+	}
+	ripple_hooked = true;
+	for (lv_indev_t *indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev)) {
+		if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+			lv_indev_add_event_cb(indev, ripple_indev_cb, LV_EVENT_PRESSED, NULL);
+		}
+	}
+}

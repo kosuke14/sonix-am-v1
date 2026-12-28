@@ -1,0 +1,16 @@
+#!/bin/sh
+# D-Bus is started on demand by Sonix (bluetooth.c: ensure_dbus) when
+# Bluetooth is switched on, so a player that never uses Bluetooth does not keep
+# a system bus daemon resident from boot. Keep the socket directories ready.
+case "$1" in
+start)
+	[ -d /var/run/dbus ] || mkdir -p /var/run/dbus
+	[ -d /var/lock/subsys ] || mkdir -p /var/lock/subsys
+	[ -d /tmp/dbus ] || mkdir -p /tmp/dbus
+	;;
+stop)
+	killall dbus-daemon 2>/dev/null || true
+	rm -f /var/run/messagebus.pid /var/lock/subsys/dbus-daemon
+	;;
+esac
+exit 0

@@ -6,6 +6,11 @@
 
 void switch_screen(lv_obj_t *target_screen);
 
+// Makes the next screen change cross-fade only, without the horizontal slide.
+// Used when one action moves more than one page (control-centre long-press
+// links, Home, a multi-level return).
+void switcher_transition_fade_only_next(void);
+
 // Marks a scrollable page body that reopens at the top whenever its page is
 // entered afresh -- from a parent menu, a row, a corner button -- and keeps
 // its offset when the page is returned to by the chevron or the swipe-back

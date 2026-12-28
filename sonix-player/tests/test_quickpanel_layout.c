@@ -108,6 +108,7 @@ void switch_screen(lv_obj_t *target) {
 	page_switches++;
 	page_switched_to = target;
 }
+void switcher_transition_fade_only_next(void) {}
 bool player_sheet_is_open(void) { return false; }
 bool gestures_stock(void) { return false; } // the classic scheme: the sheet parks above
 void player_sheet_close(bool animate) { (void)animate; }

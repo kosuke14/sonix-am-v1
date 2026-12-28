@@ -10,10 +10,14 @@
 #include "lvgl/src/display/lv_display_private.h"
 
 #include <dirent.h>
+#include <malloc.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 // A language is a table: one arena holding all the text, one array of entries
 // pointing into it, and a hash index over the keys. Two of these exist for a
@@ -30,8 +34,8 @@
 typedef struct {
 	uint32_t key_at; // offsets into the arena, not pointers: it moves as it grows
 	uint32_t value_at;
-	int next;		// index of the next entry in this bucket, -1 at the end
-	int value_next; // the same chain for the by-value index below
+	int16_t next;		// index of the next entry in this bucket, -1 at the end
+	int16_t value_next; // the same chain for the by-value index below
 } entry_t;
 
 typedef struct {
@@ -39,15 +43,16 @@ typedef struct {
 	size_t used, size;
 	entry_t entries[MAX_ENTRIES];
 	int count;
-	int buckets[BUCKETS];
+	int16_t buckets[BUCKETS];
 	// The same index the other way round, keyed on the translation rather than
 	// on the tag. The re-labelling below asks nine hundred-odd questions of it
 	// for every label on every page at once, and walking the whole table for
 	// each of them is the language change taking seconds rather than a moment.
-	int value_buckets[BUCKETS];
+	int16_t value_buckets[BUCKETS];
 } table_t;
 
-static table_t live;
+static table_t *live;
+static table_t fallback_live;
 static char current[64] = "Italiano";
 static char dir_path[256] = LANG_DIR;
 
@@ -62,6 +67,27 @@ static unsigned hash_of(const char *s) {
 		h *= 16777619u;
 	}
 	return h;
+}
+
+// One table lives for a switch at most, and the old one is handed straight
+// back to the kernel when the new one replaces it. Mapping it directly avoids
+// keeping a second 30 KB table in the C library's arena forever after the
+// first language change.
+static size_t table_map_size(void) {
+	long page = sysconf(_SC_PAGESIZE);
+	size_t unit = page > 0 ? (size_t)page : 4096u;
+	return (sizeof(table_t) + unit - 1) / unit * unit;
+}
+
+static table_t *table_alloc(void) {
+	void *p = mmap(NULL, table_map_size(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return p == MAP_FAILED ? NULL : (table_t *)p;
+}
+
+static void table_release(table_t *t) {
+	if (t && t != &fallback_live) {
+		munmap(t, table_map_size());
+	}
 }
 
 static void table_reset(table_t *t) {
@@ -118,8 +144,8 @@ static void table_add(table_t *t, const char *key, const char *value) {
 	t->entries[t->count].value_at = v;
 	t->entries[t->count].next = t->buckets[b];
 	t->entries[t->count].value_next = t->value_buckets[vb];
-	t->buckets[b] = t->count;
-	t->value_buckets[vb] = t->count;
+	t->buckets[b] = (int16_t)t->count;
+	t->value_buckets[vb] = (int16_t)t->count;
 	t->count++;
 }
 
@@ -380,7 +406,13 @@ void lang_init(const char *dir) {
 	if (dir && dir[0]) {
 		snprintf(dir_path, sizeof(dir_path), "%s", dir);
 	}
-	table_reset(&live);
+	if (!live) {
+		live = table_alloc();
+		if (!live) {
+			live = &fallback_live;
+		}
+	}
+	table_reset(live);
 
 	// With no line in the config nobody has chosen yet: this is the first boot,
 	// and it starts in English -- not because English is better, but because it
@@ -390,7 +422,7 @@ void lang_init(const char *dir) {
 	const char *chosen = config_get("ui", "language", NULL);
 	snprintf(current, sizeof(current), "%s", chosen ? chosen : LANG_FIRST_BOOT);
 
-	if (load_named(&live, current)) {
+	if (load_named(live, current)) {
 		return;
 	}
 
@@ -412,7 +444,7 @@ void lang_init(const char *dir) {
 		if (strcmp(current, fallbacks[i]) == 0) {
 			continue;
 		}
-		if (load_named(&live, fallbacks[i])) {
+		if (load_named(live, fallbacks[i])) {
 			printf("lang: %s is not in %s; starting in %s\n", current, dir_path, fallbacks[i]);
 			snprintf(current, sizeof(current), "%s", fallbacks[i]);
 			config_set("ui", "language", current);
@@ -431,7 +463,7 @@ const char *tr(const char *text) {
 	if (!text) {
 		return "";
 	}
-	const char *found = table_find(&live, text);
+	const char *found = table_find(live, text);
 	return found ? found : text;
 }
 
@@ -614,34 +646,40 @@ bool lang_set(const char *name) {
 		return true;
 	}
 
-	// Static rather than on the stack: the table carries two indexes now and is
-	// forty kilobytes, which is more than a page's worth of stack to take for
-	// the length of one call.
-	static table_t next;
-	memset(&next, 0, sizeof(next));
-	table_reset(&next);
+	// The new table is mapped beside the live one, filled, then swapped in; the
+	// old mapping is released at once, so only one persists after the switch.
+	table_t *next = table_alloc();
+	if (!next) {
+		fprintf(stderr, "lang: cannot allocate a language table\n");
+		return false;
+	}
+	table_reset(next);
 
 	char path[512];
 	path_for(path, sizeof(path), name);
-	if (!load_file(&next, path)) {
+	if (!load_file(next, path)) {
 		// With tags in the source there is no free language: Italian is a file
 		// too, and an unreadable file is a failure for any language, since an
 		// empty table would show bare tags.
-		table_reset(&next);
-		free(next.arena);
+		table_reset(next);
+		table_release(next);
 		fprintf(stderr, "lang: %s not readable\n", path);
 		return false;
 	}
 
-	relabel_everything(&live, &next);
+	relabel_everything(live, next);
 
-	free(live.arena);
+	table_t *old = live;
+	free(old->arena);
 	live = next;
+	// Never release fallback_live: its storage is static, not mapped.
+	table_release(old);
+	malloc_trim(0);
 
 	snprintf(current, sizeof(current), "%s", name);
 	config_set("ui", "language", current);
 	config_save();
-	printf("lang: switched to %s (%d texts)\n", current, live.count);
+	printf("lang: switched to %s (%d texts)\n", current, live->count);
 	return true;
 }
 

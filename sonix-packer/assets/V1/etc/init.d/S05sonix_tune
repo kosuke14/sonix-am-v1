@@ -1,0 +1,20 @@
+#!/bin/sh
+# Runtime memory tuning for the 64 MB TempoTec V1.
+#
+# The kernel itself stays the stock one (the packer keeps its chunks byte for
+# byte); these are the knobs it exposes. Reclaim dentries and inodes sooner,
+# keep dirty writeback small so a card write cannot tie up a large slice of RAM,
+# and treat swap as a last resort on a player with none.
+case "$1" in
+start)
+	tune() {
+		[ -w "$1" ] || return 0
+		printf '%s\n' "$2" > "$1" 2>/dev/null || true
+	}
+	tune /proc/sys/vm/vfs_cache_pressure 200
+	tune /proc/sys/vm/dirty_background_ratio 5
+	tune /proc/sys/vm/dirty_ratio 15
+	tune /proc/sys/vm/swappiness 10
+	;;
+esac
+exit 0
