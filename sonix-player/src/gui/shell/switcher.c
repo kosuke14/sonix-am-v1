@@ -908,7 +908,9 @@ static void load_screen_mode(lv_obj_t *target_screen, int direction) {
 		lv_anim_set_exec_cb(&slide, page_transition_slide_exec_cb);
 		lv_anim_set_values(&slide, 0, PAGE_TRANSITION_PROGRESS_MAX);
 		lv_anim_set_duration(&slide, PAGE_TRANSITION_MS);
-		lv_anim_set_path_cb(&slide, lv_anim_path_ease_out);
+		// Ease both ends of the slide so the motion starts and settles softly
+		// rather than snapping into its travel speed on the first frame.
+		lv_anim_set_path_cb(&slide, lv_anim_path_ease_in_out);
 		lv_anim_set_completed_cb(&slide, page_transition_done_cb);
 		lv_anim_start(&slide);
 

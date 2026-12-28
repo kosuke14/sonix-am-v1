@@ -536,11 +536,12 @@ a self-signed certificate), and HLS.
 - **Settings → Appearance → UI animations** turns these page, tile, return and
   prompt animations off for instant transitions. On by default.
 - **Touch ripple** - pressing any button, row, tile, pill, switch or other
-  pressable control shows a short accent-coloured ripple expanding and fading
-  from the touch point, clipped to the control's rounded bounds. Screens and
-  full-page gesture ground are skipped. **Settings → Appearance → Touch ripple**
-  turns it off independently (on by default); UI animations off also disables
-  it.
+  pressable control shows an accent-coloured ripple from the touch point,
+  clipped to the control's rounded bounds. While the finger is held it expands
+  with a slow ease-out and holds at full size and peak opacity; releasing the
+  finger starts a fast ease-out fade-out. Screens and full-page gesture ground
+  are skipped. **Settings → Appearance → Touch ripple** turns it off
+  independently (on by default); UI animations off also disables it.
 
 ## Games
 

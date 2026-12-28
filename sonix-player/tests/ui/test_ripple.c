@@ -1,5 +1,6 @@
 // The global touch ripple on real LVGL pointer dispatch: creation, clipping,
-// expansion/fade, cleanup, and the settings that turn it off.
+// slow held expansion that holds at peak opacity, fast release fade, cleanup,
+// and the settings that turn it off.
 #define _DEFAULT_SOURCE
 #include <assert.h>
 #include <stdio.h>
@@ -87,7 +88,7 @@ int main(void) {
 	unsigned top = lv_obj_get_child_count(lv_layer_top());
 
 	// Press on a button: one clipped wrapper matching its bounds and corner,
-	// with an expanding, fading circle inside.
+	// with an expanding circle inside.
 	press_at(indev, 55, 60);
 	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
 	lv_obj_t *wrap = lv_obj_get_child(lv_layer_top(), (int32_t)top);
@@ -115,13 +116,33 @@ int main(void) {
 	int32_t w2 = lv_obj_get_width(dot);
 	lv_opa_t o2 = lv_obj_get_style_bg_opa(dot, LV_PART_MAIN);
 	assert(w2 > w1);
-	assert(o2 < o1);
+	// While the finger is still down the opacity holds at its peak; only the
+	// radius continues toward full size.
+	assert(o2 == o1);
 
-	// The animation ends by removing its own objects.
-	lv_tick_inc(300);
+	// The slow press expansion completes and then holds: nothing is deleted
+	// and the circle stays fully opaque until release.
+	lv_tick_inc(320);
+	lv_timer_handler();
+	lv_obj_update_layout(wrap);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
+	int32_t w3 = lv_obj_get_width(dot);
+	lv_opa_t o3 = lv_obj_get_style_bg_opa(dot, LV_PART_MAIN);
+	assert(w3 > w2);
+	assert(o3 == o1);
+
+	// Release starts the fast fade; it is finished well before the old press
+	// duration and removes its own objects.
+	release_at(indev, 55, 60);
+	lv_tick_inc(20);
+	lv_timer_handler();
+	lv_obj_update_layout(wrap);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
+	lv_opa_t ofade = lv_obj_get_style_bg_opa(dot, LV_PART_MAIN);
+	assert(ofade < o3);
+	lv_tick_inc(180);
 	lv_timer_handler();
 	assert(lv_obj_get_child_count(lv_layer_top()) == top);
-	release_at(indev, 55, 60);
 
 	// Disabled and hidden controls do not ripple.
 	lv_obj_add_state(btn, LV_STATE_DISABLED);
@@ -168,13 +189,17 @@ int main(void) {
 	release_at(indev, 55, 60);
 	config_set_bool("ui", "animations", true);
 
-	// Pressing inside the button again works after the switches are restored.
+	// Pressing inside the button again works after the switches are restored;
+	// a short press fades out only once the finger lifts.
 	press_at(indev, 55, 60);
 	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
 	lv_tick_inc(400);
 	lv_timer_handler();
-	assert(lv_obj_get_child_count(lv_layer_top()) == top);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
 	release_at(indev, 55, 60);
+	lv_tick_inc(200);
+	lv_timer_handler();
+	assert(lv_obj_get_child_count(lv_layer_top()) == top);
 
 	lv_deinit();
 	unlink(cfg_path);

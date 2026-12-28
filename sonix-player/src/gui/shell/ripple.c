@@ -9,16 +9,18 @@
 #include "src/gui/shell/theme.h"
 #include "src/system/core/config.h"
 
-// The ripple is two objects and one animation, all born on the press and gone
-// by the end. The wrapper has the pressed control's bounds and rounded corner,
-// clips its child, and sits on the top layer so it is never covered by the
-// page it belongs to; the child is the expanding, fading circle. No snapshot,
-// no layer and no persistent buffer is involved.
+// The ripple is two objects, all born on the press and gone after the release
+// fade. The wrapper has the pressed control's bounds and rounded corner, clips
+// its child, and sits on the top layer so it is never covered by the page it
+// belongs to; the child is the circle. While the finger is down it expands
+// with a slightly slow ease-out and then holds at its full radius and peak
+// opacity, like Material Design 3. Releasing the finger starts a much faster
+// ease-out fade (finishing the expansion if the tap was short).
 
-#define RIPPLE_ANIM_MS 320
+#define RIPPLE_PRESS_MS 480
+#define RIPPLE_RELEASE_MS 140
 #define RIPPLE_PROGRESS_MAX 1024
 #define RIPPLE_PEAK_OPA 64
-#define RIPPLE_FADE_IN 96
 
 static bool ripple_hooked;
 static lv_obj_t *ripple_wrap;
@@ -26,6 +28,11 @@ static lv_obj_t *ripple_dot;
 static int32_t ripple_cx;
 static int32_t ripple_cy;
 static int32_t ripple_max_r;
+static int32_t ripple_cur_r;
+static lv_opa_t ripple_cur_opa;
+static int32_t ripple_release_from_r;
+static lv_opa_t ripple_release_from_opa;
+static bool ripple_releasing;
 
 static int32_t ripple_isqrt(int32_t n) {
 	if (n <= 0) {
@@ -44,7 +51,23 @@ static bool ripple_enabled(void) {
 	return config_get_bool("ui", "ripple", true) && config_get_bool("ui", "animations", true);
 }
 
-static void ripple_exec_cb(void *var, int32_t value) {
+static void ripple_done_cb(lv_anim_t *a);
+
+static void ripple_apply_geometry(int32_t r, lv_opa_t opa) {
+	if (!ripple_dot) {
+		return;
+	}
+	if (r < 1) {
+		r = 1;
+	}
+	ripple_cur_r = r;
+	ripple_cur_opa = opa;
+	lv_obj_set_size(ripple_dot, r * 2, r * 2);
+	lv_obj_set_pos(ripple_dot, ripple_cx - r, ripple_cy - r);
+	lv_obj_set_style_bg_opa(ripple_dot, opa, 0);
+}
+
+static void ripple_expand_exec_cb(void *var, int32_t value) {
 	if (!ripple_dot || var != ripple_dot) {
 		return;
 	}
@@ -53,32 +76,54 @@ static void ripple_exec_cb(void *var, int32_t value) {
 	} else if (value > RIPPLE_PROGRESS_MAX) {
 		value = RIPPLE_PROGRESS_MAX;
 	}
+	// The animation's path supplies the slow, soft ease-out; the value is
+	// already the eased position. The pressed ripple stays at peak opacity
+	// over the whole expansion and holds it while the finger is down.
+	int32_t r = (ripple_max_r * value) / RIPPLE_PROGRESS_MAX;
+	ripple_apply_geometry(r, RIPPLE_PEAK_OPA);
+}
 
-	// Fast start, soft landing: easeOutQuart in fixed point, matching the
-	// panel's other transitions.
-	uint64_t inv = (uint64_t)(RIPPLE_PROGRESS_MAX - value);
-	uint64_t inv2 = inv * inv;
-	uint64_t inv4 = inv2 * inv2;
-	int32_t eased = (int32_t)((((uint64_t)1 << 40) - inv4) >> 30);
-	int32_t r = (ripple_max_r * eased) / RIPPLE_PROGRESS_MAX;
-	if (r < 1) {
-		r = 1;
+static void ripple_expand_done_cb(lv_anim_t *a) {
+	if (!ripple_dot || a->var != ripple_dot || ripple_releasing) {
+		return;
 	}
-	int32_t diameter = r * 2;
-	lv_obj_set_size(ripple_dot, diameter, diameter);
-	lv_obj_set_pos(ripple_dot, ripple_cx - r, ripple_cy - r);
+	ripple_apply_geometry(ripple_max_r, RIPPLE_PEAK_OPA);
+}
 
-	// Appear in the first few frames, then fade out over the rest of the
-	// expansion. The rest state is fully transparent, so the final frame is
-	// already invisible before the object is removed.
-	lv_opa_t opa;
-	if (value < RIPPLE_FADE_IN) {
-		opa = (lv_opa_t)((RIPPLE_PEAK_OPA * value) / RIPPLE_FADE_IN);
-	} else {
-		opa = (lv_opa_t)((RIPPLE_PEAK_OPA * (RIPPLE_PROGRESS_MAX - value)) /
-						 (RIPPLE_PROGRESS_MAX - RIPPLE_FADE_IN));
+static void ripple_release_exec_cb(void *var, int32_t value) {
+	if (!ripple_dot || var != ripple_dot) {
+		return;
 	}
-	lv_obj_set_style_bg_opa(ripple_dot, opa, 0);
+	if (value < 0) {
+		value = 0;
+	} else if (value > RIPPLE_PROGRESS_MAX) {
+		value = RIPPLE_PROGRESS_MAX;
+	}
+	int32_t r = ripple_release_from_r +
+				(ripple_max_r - ripple_release_from_r) * value / RIPPLE_PROGRESS_MAX;
+	lv_opa_t opa = (lv_opa_t)((int32_t)ripple_release_from_opa *
+							  (RIPPLE_PROGRESS_MAX - value) / RIPPLE_PROGRESS_MAX);
+	ripple_apply_geometry(r, opa);
+}
+
+static void ripple_release(void) {
+	if (!ripple_dot || ripple_releasing) {
+		return;
+	}
+	ripple_releasing = true;
+	lv_anim_delete(ripple_dot, ripple_expand_exec_cb);
+	ripple_release_from_r = ripple_cur_r > 0 ? ripple_cur_r : 1;
+	ripple_release_from_opa = ripple_cur_opa > LV_OPA_MIN ? ripple_cur_opa : RIPPLE_PEAK_OPA;
+
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, ripple_dot);
+	lv_anim_set_exec_cb(&a, ripple_release_exec_cb);
+	lv_anim_set_values(&a, 0, RIPPLE_PROGRESS_MAX);
+	lv_anim_set_duration(&a, RIPPLE_RELEASE_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+	lv_anim_set_completed_cb(&a, ripple_done_cb);
+	lv_anim_start(&a);
 }
 
 static void ripple_clear(void) {
@@ -86,8 +131,12 @@ static void ripple_clear(void) {
 	lv_obj_t *dot = ripple_dot;
 	ripple_wrap = NULL;
 	ripple_dot = NULL;
+	ripple_releasing = false;
+	ripple_cur_r = 0;
+	ripple_cur_opa = LV_OPA_TRANSP;
 	if (dot) {
-		lv_anim_delete(dot, ripple_exec_cb);
+		lv_anim_delete(dot, ripple_expand_exec_cb);
+		lv_anim_delete(dot, ripple_release_exec_cb);
 	}
 	if (wrap) {
 		lv_obj_delete(wrap);
@@ -101,6 +150,9 @@ static void ripple_done_cb(lv_anim_t *a) {
 	lv_obj_t *wrap = ripple_wrap;
 	ripple_wrap = NULL;
 	ripple_dot = NULL;
+	ripple_releasing = false;
+	ripple_cur_r = 0;
+	ripple_cur_opa = LV_OPA_TRANSP;
 	if (wrap) {
 		lv_obj_delete(wrap);
 	}
@@ -188,7 +240,12 @@ static lv_color_t ripple_color_for(lv_obj_t *target) {
 }
 
 static void ripple_indev_cb(lv_event_t *e) {
-	if (lv_event_get_code(e) != LV_EVENT_PRESSED || !ripple_enabled()) {
+	lv_event_code_t code = lv_event_get_code(e);
+	if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST || code == LV_EVENT_INDEV_RESET) {
+		ripple_release();
+		return;
+	}
+	if (code != LV_EVENT_PRESSED || !ripple_enabled()) {
 		return;
 	}
 	lv_indev_t *indev = lv_indev_active();
@@ -277,6 +334,7 @@ static void ripple_indev_cb(lv_event_t *e) {
 
 	ripple_wrap = wrap;
 	ripple_dot = dot;
+	ripple_releasing = false;
 	ripple_cx = p.x - visible.x1;
 	ripple_cy = p.y - visible.y1;
 	// Cover the furthest corner from the touch point, so the last frame fills
@@ -292,17 +350,17 @@ static void ripple_indev_cb(lv_event_t *e) {
 		ripple_max_r = 8;
 	}
 
-	ripple_exec_cb(dot, 0);
+	ripple_apply_geometry(1, RIPPLE_PEAK_OPA);
 	lv_obj_move_foreground(wrap);
 
 	lv_anim_t a;
 	lv_anim_init(&a);
 	lv_anim_set_var(&a, dot);
-	lv_anim_set_exec_cb(&a, ripple_exec_cb);
+	lv_anim_set_exec_cb(&a, ripple_expand_exec_cb);
 	lv_anim_set_values(&a, 0, RIPPLE_PROGRESS_MAX);
-	lv_anim_set_duration(&a, RIPPLE_ANIM_MS);
-	lv_anim_set_path_cb(&a, lv_anim_path_linear);
-	lv_anim_set_completed_cb(&a, ripple_done_cb);
+	lv_anim_set_duration(&a, RIPPLE_PRESS_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+	lv_anim_set_completed_cb(&a, ripple_expand_done_cb);
 	lv_anim_start(&a);
 }
 
@@ -313,7 +371,7 @@ void ripple_init(void) {
 	ripple_hooked = true;
 	for (lv_indev_t *indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev)) {
 		if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
-			lv_indev_add_event_cb(indev, ripple_indev_cb, LV_EVENT_PRESSED, NULL);
+			lv_indev_add_event_cb(indev, ripple_indev_cb, LV_EVENT_ALL, NULL);
 		}
 	}
 }
