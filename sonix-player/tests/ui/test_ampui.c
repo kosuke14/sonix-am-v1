@@ -472,6 +472,8 @@ int ampapi_search_songs(const char *dev_token, const char *music_user_token,
 static char last_search_kind[32];
 static char last_search_term[128];
 static int search_calls;
+static int test_home_delay_us;
+static int test_library_delay_us;
 int ampapi_search_kind(const char *dev_token, const char *music_user_token,
 					   const char *storefront, const char *kind, const char *term,
 					   ampapi_song_t *out, int max, char *error, size_t error_size) {
@@ -545,6 +547,9 @@ int ampapi_library_kind_page_sorted(const char *dev_token, const char *music_use
 									bool *has_more, ampapi_song_t *out, char *error,
 									size_t error_size) {
 	test_library_sort_calls++;
+	if (test_library_delay_us > 0) {
+		usleep((useconds_t)test_library_delay_us);
+	}
 	test_library_sort_mode = sort_mode;
 	if (test_library_sort_fake && kind && strcmp(kind, AMPAPI_ALBUMS) == 0 && out && max >= 2) {
 		if (has_more) { *has_more = false; }
@@ -809,6 +814,9 @@ static int push_test_shelf(ampapi_shelf_t *out, int max_shelves, int max_items, 
 int ampapi_home(const char *dev_token, const char *music_user_token, ampapi_shelf_t *out,
 				int max_shelves, int max_items, char *error, size_t error_size) {
 	(void)dev_token; (void)music_user_token; (void)error; (void)error_size;
+	if (test_home_delay_us > 0) {
+		usleep((useconds_t)test_home_delay_us);
+	}
 	return push_test_shelf(out, max_shelves, max_items, "Test Shelf", "recommended",
 						   "songs", "12345", "Test Song", "Test Artist");
 }
@@ -925,6 +933,23 @@ static lv_obj_t *child_of_type(lv_obj_t *obj, const lv_obj_class_t *type) {
 		lv_obj_t *child = lv_obj_get_child(obj, i);
 		if (lv_obj_check_type(child, type)) {
 			return child;
+		}
+	}
+	return NULL;
+}
+
+static lv_obj_t *find_visible_arc(lv_obj_t *root) {
+	if (!root || lv_obj_is_hidden(root)) {
+		return NULL;
+	}
+	if (lv_obj_check_type(root, &lv_arc_class)) {
+		return root;
+	}
+	uint32_t n = lv_obj_get_child_count(root);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *hit = find_visible_arc(lv_obj_get_child(root, i));
+		if (hit) {
+			return hit;
 		}
 	}
 	return NULL;
@@ -1254,6 +1279,65 @@ static void test_amp_resume_prompt(void) {
 	test_signed_in = false;
 	confirm_up = false;
 	printf("PASS Apple Music home resume button restores position, queue, mode and Autoplay state\n");
+}
+
+static lv_obj_t *current_textarea(void);
+
+// Page loads show a Material indeterminate ring inside the page, keep the
+// rest of the shell interactive, and never use a full-screen busy toast.
+static void test_inline_loading_rings(void) {
+	test_signed_in = true;
+	test_home_delay_us = 200000;
+	int busy_before = busy_toasts;
+	load_main_again();
+	assert(busy_toasts == busy_before); // no full-screen busy overlay
+	lv_obj_t *ring = find_visible_arc(lv_screen_active());
+	assert(ring);
+	assert(lv_obj_get_style_arc_opa(ring, LV_PART_INDICATOR) > LV_OPA_MIN);
+	assert(lv_obj_get_style_arc_opa(ring, LV_PART_MAIN) > LV_OPA_MIN);
+	assert(lv_obj_get_style_arc_width(ring, LV_PART_INDICATOR) >= 3);
+	// The ring is animated: its rotation/sweep advances over time.
+	int32_t rot_before = lv_arc_get_rotation(ring);
+	lv_value_precise_t end_before = lv_arc_get_angle_end(ring);
+	for (int i = 0; i < 3; i++) {
+		lv_tick_inc(100);
+		lv_timer_handler();
+	}
+	assert(lv_arc_get_rotation(ring) != rot_before ||
+		   lv_arc_get_angle_end(ring) != end_before);
+
+	// Switching tabs is not blocked while the Home fetch is still asleep; the
+	// New tab immediately shows its own inline ring and then its content.
+	lv_obj_t *new_tab = button_with_label(lv_screen_active(), tr("amp_tab_new"));
+	assert(new_tab);
+	press(new_tab);
+	assert(busy_toasts == busy_before);
+	assert(find_visible_arc(lv_screen_active()) != NULL);
+	assert(wait_for_text("Test New Album"));
+	test_home_delay_us = 0;
+
+	// A list page also puts its ring inside the list body, not over the whole
+	// screen, and its page header is usable while the rows load.
+	lv_obj_t *lib_tab = button_with_label(lv_screen_active(), tr("amp_tab_library"));
+	assert(lib_tab);
+	press(lib_tab);
+	lv_obj_t *albums_kind = button_with_label(lv_screen_active(), tr("amp_kind_albums"));
+	assert(albums_kind);
+	test_library_delay_us = 180000;
+	press(albums_kind);
+	assert(busy_toasts == busy_before);
+	ring = find_visible_arc(lv_screen_active());
+	assert(ring);
+	assert(button_with_label(lv_screen_active(), tr("amp_back")));
+	assert(wait_for_text("Library Song"));
+	test_library_delay_us = 0;
+	lv_obj_t *home_tab = button_with_label(amp_screen, tr("amp_tab_home"));
+	assert(home_tab);
+	stack_push(amp_screen);
+	press(home_tab);
+	assert(wait_for_text("Test Shelf"));
+	assert(busy_toasts == busy_before);
+	printf("PASS inline Material loading rings keep pages interactive without full-screen busy overlays\n");
 }
 
 static void test_signed_in_tabs(void) {
@@ -2026,6 +2110,7 @@ int main(int argc, char **argv) {
 	test_signed_out_welcome();
 	test_amp_resume_prompt();
 	test_setup_lib_recent();
+	test_inline_loading_rings();
 	test_signed_in_tabs();
 	test_search_pills_menus_and_artist_pages();
 	test_library_artist_show_in_apple_music();

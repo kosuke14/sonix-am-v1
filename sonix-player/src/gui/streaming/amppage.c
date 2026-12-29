@@ -9,6 +9,7 @@
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/spinner.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
@@ -65,6 +66,7 @@ static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
 static gui_config_t *config;
 static bool busy;
+static bool busy_modal; // only auth/action jobs still use the toast busy card
 static bool remember_checked; // the private file exists; the switch mirrors it
 static char pending_user[128], pending_pass[128]; // wiped once the outcome is in
 static lv_obj_t *resume_button;
@@ -183,6 +185,8 @@ typedef struct {
 	char code[8]; // the 2FA code, when the flow asks for one
 } job_t;
 
+static job_kind_t active_job_kind;
+
 typedef struct {
 	job_t job;
 	ampapi_song_t *songs;
@@ -296,6 +300,9 @@ static uint8_t list_sel[AMP_PAGE_MAX];
 static int list_sel_count;
 static bool list_selecting;
 static bool list_bulk_all;
+static bool list_loading;      // a fresh list page is being fetched (inline ring)
+static bool list_loading_more; // the next page is being fetched (ring in the more row)
+static char list_error[192];
 static char list_title_saved[128];
 static int menu_index = -1;
 static int parent_scroll_y;
@@ -322,6 +329,7 @@ static ampapi_song_t *lib_recent_albums;
 static int lib_recent_count;
 static bool lib_recent_loaded;
 static bool lib_recent_loading;
+static bool lib_recent_rebuild_pending;
 static time_t lib_recent_loaded_at;
 static char lib_recent_error[192];
 static int lib_sort_mode; // library lists: 0 = added (newest first), 1 = A-Z
@@ -331,6 +339,8 @@ static void lib_recent_maybe_refresh(void);
 static void lib_recent_clear(void);
 static void library_recent_refresh_async(void *user);
 static void update_download_marks(void);
+static void rebuild_list(void);
+static void add_load_more_row(void);
 
 static void station_playback_begin(bool station) {
 	if (station && list_source_id[0]) {
@@ -851,6 +861,42 @@ if (job.kind == JOB_SEARCH) {
 	return NULL;
 }
 
+static bool job_is_shelf(job_kind_t kind) {
+	return kind == JOB_HOME || kind == JOB_NEW || kind == JOB_RADIO;
+}
+
+// A page/list fetch shows its wait in the page itself (inline ring), not as a
+// full-screen modal that swallows every touch while the network answers.
+static bool job_is_catalog_resolve(job_kind_t kind) {
+	return kind == JOB_ARTIST_CATALOG || kind == JOB_COLLECTION_CATALOG;
+}
+
+static bool job_is_page_fetch(job_kind_t kind) {
+	return job_is_shelf(kind) || kind == JOB_SEARCH || kind == JOB_ALBUM || kind == JOB_DRILL ||
+		   kind == JOB_STATION || kind == JOB_ARTIST_TOP || kind == JOB_ME ||
+		   job_is_catalog_resolve(kind);
+}
+
+static bool job_is_list_fetch(job_kind_t kind) {
+	return kind == JOB_SEARCH || kind == JOB_ALBUM || kind == JOB_DRILL ||
+		   kind == JOB_STATION || kind == JOB_ARTIST_TOP;
+}
+
+// Sign-in/out keeps its modal wait; cancelling one by browsing away would leave
+// pending credentials half consumed, and it is a deliberate action rather than
+// a page load.
+static bool job_is_auth(job_kind_t kind) {
+	return kind == JOB_LOGIN || kind == JOB_2FA || kind == JOB_LOGOUT;
+}
+
+static void job_finish_busy(void) {
+	busy = false;
+	if (busy_modal) {
+		toast_busy_end();
+		busy_modal = false;
+	}
+}
+
 static bool submit(job_t *job) {
 	if (!amp_wifi_online() && job->kind != JOB_LOGOUT) {
 		toast_error("enable_wi_fi_first");
@@ -881,6 +927,7 @@ static bool submit(job_t *job) {
 	pthread_cond_signal(&job_ready);
 	pthread_mutex_unlock(&job_lock);
 	busy = true;
+	active_job_kind = job->kind;
 	if (job->kind == JOB_SEARCH || job->kind == JOB_ALBUM || job->kind == JOB_DRILL ||
 		job->kind == JOB_STATION || job->kind == JOB_ARTIST_TOP ||
 		job->kind == JOB_ARTIST_CATALOG || job->kind == JOB_COLLECTION_CATALOG ||
@@ -893,7 +940,10 @@ static bool submit(job_t *job) {
 	} else {
 		job_owner = settings_screen;
 	}
-	toast_busy("loading");
+	busy_modal = !job_is_page_fetch(job->kind);
+	if (busy_modal) {
+		toast_busy("loading");
+	}
 	return true;
 }
 
@@ -905,9 +955,10 @@ static void invalidate_job(void) {
 	free_result(mail);
 	mail = NULL;
 	pthread_mutex_unlock(&job_lock);
-	busy = false;
+	job_finish_busy();
 	job_owner = NULL;
-	toast_busy_end();
+	list_loading = false;
+	list_loading_more = false;
 }
 
 static void page_left_cb(lv_event_t *e) {
@@ -1900,19 +1951,11 @@ static void list_clear(list_view_t view) {
 	shown_count = 0;
 	shown_has_more = false;
 	view_kind = view;
-	for (int i = 0; i < AMP_PAGE_MAX; i++) {
-		list_rows_obj[i] = NULL;
-		list_rows_check[i] = NULL;
-		list_rows_menu[i] = NULL;
-		list_rows_ring[i] = NULL;
-		list_rows_dl[i] = NULL;
-	}
-	art_forget_rows();
-	list_more_row = NULL;
-	lv_obj_clean(list_container);
-	lv_obj_scroll_to_y(list_container, 0, LV_ANIM_OFF);
+	list_loading = true;
+	list_loading_more = false;
+	list_error[0] = '\0';
 	lv_label_set_text(list_title, tr("applemusic_searching"));
-	list_update_corner_buttons();
+	rebuild_list();
 	if (lv_screen_active() != list_screen) {
 		switch_screen(list_screen);
 	}
@@ -2190,11 +2233,14 @@ static void kind_row_look(int i, const lv_image_dsc_t **icon, theme_semantic_t *
 // albums, artists or playlists. A tap re-runs the search under the new kind.
 static void kind_pill_cb(lv_event_t *e) {
 	int idx = (int)(intptr_t)lv_event_get_user_data(e);
-	if (busy || switcher_back_drag_active()) {
+	if (switcher_back_drag_active() || kind_index(view_kind) == idx) {
 		return;
 	}
-	if (kind_index(view_kind) == idx) {
-		return;
+	if (busy) {
+		if (job_owner != list_screen || !job_is_list_fetch(active_job_kind)) {
+			return;
+		}
+		invalidate_job();
 	}
 	search_kind_idx = idx;
 	if (search_term[0]) {
@@ -2208,9 +2254,15 @@ static void kind_pill_cb(lv_event_t *e) {
 // the artist's songs before the album shelves.
 static void artist_top_songs_cb(lv_event_t *e) {
 	(void)e;
-	if (busy || switcher_back_drag_active() || view_kind != VIEW_ARTIST_ALBUMS ||
+	if (switcher_back_drag_active() || view_kind != VIEW_ARTIST_ALBUMS ||
 		view_library_source || !list_source_id[0]) {
 		return;
+	}
+	if (busy) {
+		if (job_owner != list_screen || !job_is_list_fetch(active_job_kind)) {
+			return;
+		}
+		invalidate_job();
 	}
 	char artist[128], artist_id[128], title[192];
 	snprintf(artist, sizeof(artist), "%s", list_source_term[0] ? list_source_term
@@ -2236,8 +2288,15 @@ static void artist_top_songs_cb(lv_event_t *e) {
 // from memory when there is one, otherwise the screen the list came from.
 static void back_cb(lv_event_t *e) {
 	(void)e;
-	if (busy || switcher_back_drag_active()) {
+	if (switcher_back_drag_active()) {
 		return;
+	}
+	if (busy) {
+		if (job_owner != list_screen ||
+			(!job_is_list_fetch(active_job_kind) && !job_is_catalog_resolve(active_job_kind))) {
+			return;
+		}
+		invalidate_job();
 	}
 	if (list_selecting) {
 		selection_stop();
@@ -2845,7 +2904,7 @@ static void lib_recent_done_async(void *user) {
 		lib_recent_loaded = lib_recent_albums != NULL;
 	}
 	if (active_tab == AMP_TAB_LIBRARY && lv_screen_active() == amp_screen) {
-		main_rebuild();
+		lib_recent_rebuild_pending = true;
 	}
 	free(r->songs);
 	free(r);
@@ -2935,6 +2994,7 @@ static void lib_recent_maybe_refresh(void) {
 static void lib_recent_clear(void) {
 	lib_recent_generation++;
 	lib_recent_loading = false;
+	lib_recent_rebuild_pending = false;
 	free(lib_recent_albums);
 	lib_recent_albums = NULL;
 	lib_recent_count = 0;
@@ -3471,10 +3531,17 @@ static void show_artist_in_apple_music_start(const char *library_id, const char 
 		toast_error("amp_album_failed");
 		return;
 	}
+	list_loading = true;
+	list_loading_more = false;
+	list_error[0] = '\0';
+	rebuild_list();
 	job_t job = {.kind = JOB_ARTIST_CATALOG};
 	snprintf(job.album_id, sizeof(job.album_id), "%s", library_id);
 	snprintf(job.term, sizeof(job.term), "%s", name ? name : "");
-	submit(&job);
+	if (!submit(&job)) {
+		list_loading = false;
+		rebuild_list();
+	}
 }
 
 static void artist_show_in_apple_music_cb(void *user) {
@@ -3508,10 +3575,17 @@ static void show_collection_in_apple_music_start(list_view_t target, const char 
 		toast_error("amp_show_in_apple_music_failed");
 		return;
 	}
+	list_loading = true;
+	list_loading_more = false;
+	list_error[0] = '\0';
+	rebuild_list();
 	job_t job = {.kind = JOB_COLLECTION_CATALOG, .view = (int)target};
 	snprintf(job.album_id, sizeof(job.album_id), "%s", library_id);
 	snprintf(job.term, sizeof(job.term), "%s", name ? name : "");
-	submit(&job);
+	if (!submit(&job)) {
+		list_loading = false;
+		rebuild_list();
+	}
 }
 
 static void collection_show_in_apple_music_cb(void *user) {
@@ -3983,10 +4057,15 @@ static void add_load_more_row(void) {
 	lv_obj_set_scrollable(row, false);
 	lv_obj_set_event_bubble(row, true);
 	lv_obj_add_event_cb(row, load_more_cb, LV_EVENT_SHORT_CLICKED, NULL);
-	lv_obj_t *lbl = lv_label_create(row);
-	lv_label_set_text(lbl, tr("amp_load_more"));
-	lv_obj_set_style_text_font(lbl, &font_ui_18, 0);
-	lv_obj_add_style(lbl, &theme_style_text, 0);
+	if (list_loading_more) {
+		lv_obj_set_clickable(row, false);
+		spinner_ring_create(row, bp_is_tempotec_v1() ? 22 : 28);
+	} else {
+		lv_obj_t *lbl = lv_label_create(row);
+		lv_label_set_text(lbl, tr("amp_load_more"));
+		lv_obj_set_style_text_font(lbl, &font_ui_18, 0);
+		lv_obj_add_style(lbl, &theme_style_text, 0);
+	}
 	list_more_row = row;
 }
 
@@ -3996,6 +4075,8 @@ static void load_more_cb(lv_event_t *e) {
 		!amp_wifi_online()) {
 		return;
 	}
+	list_loading_more = true;
+	add_load_more_row();
 	job_t job = {.kind = list_source_kind, .view = view_kind, .library = list_source_library,
 				 .offset = shown_count, .append = true, .sort = lib_sort_mode};
 	snprintf(job.album_id, sizeof(job.album_id), "%s", list_source_id);
@@ -4004,23 +4085,31 @@ static void load_more_cb(lv_event_t *e) {
 	submit(&job);
 }
 
-static void rebuild_list(void) {
-	if (list_selecting) {
-		selection_stop();
+// A small ring that fills the free space left in its parent (a flex column)
+// and centres the Material progress indicator in it. Used inside the page
+// being loaded -- the shelf tabs and the list page -- instead of a full-screen
+// modal veil, so the rest of the interface stays responsive while it waits.
+static void amp_loading_ring(lv_obj_t *parent) {
+	if (!parent) {
+		return;
 	}
-	selection_reset();
-	for (int i = 0; i < AMP_PAGE_MAX; i++) {
-		list_rows_obj[i] = NULL;
-		list_rows_check[i] = NULL;
-		list_rows_menu[i] = NULL;
-		list_rows_ring[i] = NULL;
-		list_rows_dl[i] = NULL;
+	lv_obj_t *box = lv_obj_create(parent);
+	if (!box) {
+		return;
 	}
-	art_forget_rows();
-	list_more_row = NULL;
-	art_view_obj = list_container;
-	lv_obj_clean(list_container);
-	lv_obj_scroll_to_y(list_container, 0, LV_ANIM_OFF);
+	lv_obj_remove_style_all(box);
+	lv_obj_set_width(box, lv_pct(100));
+	lv_obj_set_height(box, 0);
+	lv_obj_set_flex_grow(box, 1);
+	lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+						  LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_scrollable(box, false);
+	lv_obj_set_clickable(box, false);
+	spinner_ring_create(box, bp_pick(32, 40));
+}
+
+static void list_build_header(void) {
 	// The header: the four kind pills under a search, the back row
 	// everywhere else.
 	if (view_is_search(view_kind)) {
@@ -4066,6 +4155,72 @@ static void rebuild_list(void) {
 												   lib_sort_pill_cb);
 		settingsrow_pill_active(pill_added, lib_sort_mode == 0);
 		settingsrow_pill_active(pill_abc, lib_sort_mode == 1);
+	}
+}
+
+static void list_retry_cb(lv_event_t *e) {
+	(void)e;
+	if (busy || !amp_wifi_online()) {
+		return;
+	}
+	list_loading = true;
+	list_loading_more = false;
+	list_error[0] = '\0';
+	if (list_title) {
+		lv_label_set_text(list_title, tr("applemusic_searching"));
+	}
+	rebuild_list();
+	job_t job = {.kind = list_source_kind, .view = view_kind, .library = list_source_library,
+				 .sort = lib_sort_mode};
+	snprintf(job.album_id, sizeof(job.album_id), "%s", list_source_id);
+	snprintf(job.term, sizeof(job.term), "%s",
+			 list_source_term[0] ? list_source_term : lv_label_get_text(list_title));
+	submit(&job);
+}
+
+static void rebuild_list(void) {
+	if (list_selecting) {
+		selection_stop();
+	}
+	selection_reset();
+	for (int i = 0; i < AMP_PAGE_MAX; i++) {
+		list_rows_obj[i] = NULL;
+		list_rows_check[i] = NULL;
+		list_rows_menu[i] = NULL;
+		list_rows_ring[i] = NULL;
+		list_rows_dl[i] = NULL;
+	}
+	art_forget_rows();
+	list_more_row = NULL;
+	art_view_obj = list_container;
+	lv_obj_clean(list_container);
+	lv_obj_scroll_to_y(list_container, 0, LV_ANIM_OFF);
+	list_build_header();
+	if (list_loading) {
+		amp_loading_ring(list_container);
+		list_update_corner_buttons();
+		return;
+	}
+	if (list_error[0]) {
+		lv_obj_t *failed = lv_label_create(list_container);
+		lv_obj_add_style(failed, &theme_style_text_dim, 0);
+		lv_obj_set_width(failed, lv_pct(100));
+		lv_label_set_long_mode(failed, LV_LABEL_LONG_WRAP);
+		lv_obj_set_style_text_align(failed, LV_TEXT_ALIGN_CENTER, 0);
+		lv_label_set_text(failed, tr("amp_load_failed"));
+		lv_obj_t *detail = lv_label_create(list_container);
+		lv_obj_add_style(detail, &theme_style_text_dim, 0);
+		lv_obj_set_style_text_font(detail, &font_ui_16, 0);
+		lv_obj_set_width(detail, lv_pct(100));
+		lv_label_set_long_mode(detail, LV_LABEL_LONG_WRAP);
+		lv_obj_set_style_text_align(detail, LV_TEXT_ALIGN_CENTER, 0);
+		char shown_error[160];
+		snprintf(shown_error, sizeof(shown_error), "%.140s", list_error);
+		lv_label_set_text(detail, shown_error);
+		lv_obj_t *retry = settingsrow_action(list_container, "amp_retry", list_retry_cb, NULL);
+		settingsrow_add_icon(retry, &icon_refresh, THEME_SEMANTIC_CYAN);
+		list_update_corner_buttons();
+		return;
 	}
 	if (!shown_count) {
 		lv_obj_t *empty = lv_label_create(list_container);
@@ -4244,7 +4399,14 @@ static void select_tab(amp_tab_t tab) {
 	if ((int)tab < 0 || (int)tab >= AMP_TAB_COUNT) {
 		return;
 	}
+	amp_tab_t previous = active_tab;
 	active_tab = tab;
+	// A tab switch supersedes an unfinished shelf fetch (or the profile's
+	// page-open refresh) instead of being swallowed by it. Sign-in/out is a
+	// deliberate modal action and is left alone.
+	if (busy && job_owner == amp_screen && previous != tab && !job_is_auth(active_job_kind)) {
+		invalidate_job();
+	}
 	update_main_title();
 	paint_tabs();
 	main_rebuild();
@@ -4260,12 +4422,11 @@ static void select_tab(amp_tab_t tab) {
 
 static void tab_cb(lv_event_t *e) {
 	int idx = (int)(intptr_t)lv_event_get_user_data(e);
-	if (busy || switcher_back_drag_active()) {
-		/* A tab switch can supersede a shelf fetch, but not a sign-in or a
-		 * drill-down that owns the worker. */
-		if (!(busy && active_tab <= AMP_TAB_RADIO)) {
-			return;
-		}
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	if (busy && job_is_auth(active_job_kind)) {
+		return;
 	}
 	select_tab((amp_tab_t)idx);
 }
@@ -4279,13 +4440,19 @@ static void maybe_refresh_tab(amp_tab_t tab) {
 		now - tab_loaded_at[tab] < AMP_TAB_CACHE_SECS) {
 		return;
 	}
-	if (busy) {
-		invalidate_job();
-	}
-	tab_errors[tab][0] = '\0';
 	job_kind_t kind = tab == AMP_TAB_HOME ? JOB_HOME
 					  : tab == AMP_TAB_NEW ? JOB_NEW
 										   : JOB_RADIO;
+	if (busy) {
+		if (job_owner != amp_screen || job_is_auth(active_job_kind)) {
+			return;
+		}
+		if (active_job_kind == kind) {
+			return; // this shelf is already being fetched
+		}
+		invalidate_job();
+	}
+	tab_errors[tab][0] = '\0';
 	job_t job = {.kind = kind};
 	submit(&job);
 }
@@ -4302,6 +4469,9 @@ static void tab_retry_cb(lv_event_t *e) {
 		return;
 	}
 	if (busy) {
+		if (job_owner != amp_screen || job_is_auth(active_job_kind)) {
+			return;
+		}
 		invalidate_job();
 	}
 	job_kind_t kind = tab == AMP_TAB_HOME ? JOB_HOME
@@ -4444,7 +4614,7 @@ static void build_shelf_page(amp_tab_t tab) {
 			shelf_note_label(detail, true);
 			shelf_retry_button(tab);
 		} else {
-			shelf_note_label(tr("loading"), true);
+			amp_loading_ring(main_content);
 		}
 		return;
 	}
@@ -4708,7 +4878,7 @@ static void build_library_tab(void) {
 	lv_obj_set_style_pad_top(recent_head, 6, 0);
 
 	if (lib_recent_loading && lib_recent_count == 0) {
-		shelf_note_label(tr("loading"), true);
+		amp_loading_ring(main_content);
 		return;
 	}
 	if (lib_recent_count == 0) {
@@ -4720,7 +4890,7 @@ static void build_library_tab(void) {
 		} else if (lib_recent_loaded) {
 			shelf_note_label(tr("amp_no_results"), true);
 		} else {
-			shelf_note_label(tr("loading"), true);
+			amp_loading_ring(main_content);
 		}
 		return;
 	}
@@ -5811,16 +5981,51 @@ static void poll_cb(lv_timer_t *timer) {
 	failed_serial = 0;
 	pthread_mutex_unlock(&job_lock);
 	if (failed && failed == latest) {
-		busy = false;
-		toast_busy_end();
+		job_finish_busy();
+		if (list_loading) {
+			list_loading = false;
+			snprintf(list_error, sizeof(list_error), "amp_out_of_memory");
+			if (lv_screen_active() == list_screen) {
+				rebuild_list();
+			}
+		}
+		if (list_loading_more) {
+			list_loading_more = false;
+			if (lv_screen_active() == list_screen) {
+				add_load_more_row();
+			}
+		}
+		if (job_owner == amp_screen && active_tab <= AMP_TAB_RADIO) {
+			snprintf(tab_errors[active_tab], sizeof(tab_errors[active_tab]), "amp_out_of_memory");
+			tab_loaded_at[active_tab] = 0;
+		}
+		active_job_kind = JOB_HOME; // unknown after a lost result; no tab stays stuck
+		if (lv_screen_active() == amp_screen) {
+			main_rebuild();
+		}
 		toast_error("amp_out_of_memory");
 	}
 	bool login_ok = false, logout_ok = false;
 	if (result) {
 		if (result->job.serial == latest) {
-			busy = false;
-			toast_busy_end();
+			job_finish_busy();
 			if (result->count < 0) {
+				if (job_is_list_fetch(result->job.kind)) {
+					list_loading = false;
+					list_loading_more = false;
+					if (result->job.append && shown && result->job.view == (int)view_kind) {
+						add_load_more_row();
+					} else if (lv_screen_active() == list_screen) {
+						snprintf(list_error, sizeof(list_error), "%.160s",
+								 result->error[0] ? result->error : "ampapi_failed");
+						rebuild_list();
+					}
+				} else if (job_is_catalog_resolve(result->job.kind)) {
+					list_loading = false;
+					if (lv_screen_active() == list_screen) {
+						rebuild_list(); // put the current list back
+					}
+				}
 				// The page-open session refresh is not a message the user
 				// asked for: the account row already says the state. Only
 				// user-initiated jobs toast their errors.
@@ -5847,6 +6052,9 @@ static void poll_cb(lv_timer_t *timer) {
 					   result->job.kind == JOB_DRILL || result->job.kind == JOB_STATION ||
 					   result->job.kind == JOB_ARTIST_TOP) {
 				bool append = result->job.append && shown && result->job.view == (int)view_kind;
+				list_loading = false;
+				list_loading_more = false;
+				list_error[0] = '\0';
 				int old_count = append ? shown_count : 0;
 				if (append) {
 					int room = AMP_PAGE_MAX - shown_count;
@@ -5899,12 +6107,18 @@ static void poll_cb(lv_timer_t *timer) {
 				// Works from both the library artist's detail page and its row
 				// ellipsis in the Library artists list: the current list is
 				// saved as parent so Back returns to where the user came from.
+				list_loading = false;
+				list_loading_more = false;
 				if (result->count > 0 && result->song.id[0]) {
 					drill_open(JOB_DRILL, VIEW_ARTIST_ALBUMS, false, result->song.id,
 							   result->song.title[0] ? result->song.title
 													 : list_source_term);
+				} else {
+					rebuild_list();
 				}
 			} else if (result->job.kind == JOB_COLLECTION_CATALOG) {
+				list_loading = false;
+				list_loading_more = false;
 				if (result->count > 0 && result->song.id[0]) {
 					const char *name = result->song.title[0] ? result->song.title
 															  : result->job.term;
@@ -5914,6 +6128,8 @@ static void poll_cb(lv_timer_t *timer) {
 					} else {
 						drill_open(JOB_ALBUM, VIEW_ALBUM_TRACKS, false, result->song.id, name);
 					}
+				} else {
+					rebuild_list();
 				}
 			} else if (result->job.kind == JOB_PLAY_COLLECTION) {
 				if (result->count > 0) {
@@ -5999,6 +6215,12 @@ static void poll_cb(lv_timer_t *timer) {
 			}
 		}
 		free_result(result);
+	}
+
+	if (lib_recent_rebuild_pending && active_tab == AMP_TAB_LIBRARY &&
+		lv_screen_active() == amp_screen) {
+		lib_recent_rebuild_pending = false;
+		main_rebuild();
 	}
 
 	// The same 90%-progress prefetch the subsonic page drives, and the one

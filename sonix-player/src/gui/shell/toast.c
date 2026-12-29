@@ -201,8 +201,10 @@ void toast_busy(const char *text) {
 	lv_timer_pause(hide_timer);
 	lv_obj_set_hidden(icon, true);
 	if (!busy_spinner) {
-		busy_spinner = spinner_create(card, &icon_loader_big);
-		lv_obj_move_to_index(busy_spinner, 0);
+		busy_spinner = spinner_ring_create(card, 40);
+		if (busy_spinner) {
+			lv_obj_move_to_index(busy_spinner, 0);
+		}
 	}
 	const char *shown = text ? tr(text) : "";
 	fit_card(shown, true);

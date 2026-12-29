@@ -16,4 +16,11 @@
 // `icon` is &icon_loader_small or &icon_loader_big.
 lv_obj_t *spinner_create(lv_obj_t *parent, const lv_image_dsc_t *icon);
 
+// A Material-style indeterminate circular progress indicator: a rounded
+// accent arc over a faint full ring, turning continuously while its sweep
+// grows and shrinks like an intermediate linear progress bar bent into a
+// circle. It is one lv_arc widget coloured from the active theme; deleting the
+// object cancels its animations with it.
+lv_obj_t *spinner_ring_create(lv_obj_t *parent, int size);
+
 #endif /* SPINNER_H */
