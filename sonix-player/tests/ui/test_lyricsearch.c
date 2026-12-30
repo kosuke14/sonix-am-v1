@@ -97,6 +97,16 @@ static bool back_drag;
 static int sheet_closed_calls;
 static int player_return_calls;
 static char reloaded_lyrics_path[1024];
+static char override_path[1024];
+static char override_text[1024];
+
+// Strong override for the weak hook lrclib.c uses to store Apple Music stream
+// lyrics by catalog id instead of writing a sidecar beside a local file.
+bool ampstream_lyrics_override_save(const char *path, const char *lrc) {
+	snprintf(override_path, sizeof(override_path), "%s", path ? path : "");
+	snprintf(override_text, sizeof(override_text), "%s", lrc ? lrc : "");
+	return path && lrc;
+}
 
 bool player_sheet_drag_active(void) { return sheet_drag; }
 bool switcher_back_drag_active(void) { return back_drag; }
@@ -392,7 +402,27 @@ int main(int argc, char **argv) {
 
 	struct stat st;
 	assert(stat(lrc_path, &st) == 0 && st.st_size > 0);
+	assert(override_path[0] == '\0'); // a local path still writes its sidecar
 	unlink(lrc_path);
+
+	// An Apple Music stream has no sidecar; Apply routes the chosen words to
+	// the catalog-id cache hook and reloads the stream path.
+	const char *amp_path = "amp://9/0.aac";
+	recs = sample_records(&count);
+	lyricsearch_open(amp_path, recs, count);
+	lv_obj_update_layout(lyricsearch_screen);
+	row0 = button_of_label_prefix(lyricsearch_screen, "Everything");
+	lv_obj_send_event(row0, LV_EVENT_CLICKED, NULL);
+	assert(peek_fn());
+	apply_btn = button_of_label_prefix(lyricsearch_screen, tr("lyrics_apply"));
+	last_success_toast[0] = '\0';
+	reloaded_lyrics_path[0] = '\0';
+	lv_obj_send_event(apply_btn, LV_EVENT_CLICKED, NULL);
+	assert(lv_screen_active() == home_screen);
+	assert(strcmp(override_path, amp_path) == 0);
+	assert(strstr(override_text, "[00:01.00]") != NULL && strstr(override_text, "Everything") != NULL);
+	assert(strcmp(reloaded_lyrics_path, amp_path) == 0);
+	assert(strcmp(last_success_toast, "lyrics_downloaded") == 0);
 	unlink(config_path);
 
 	lv_deinit();

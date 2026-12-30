@@ -5280,6 +5280,117 @@ bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t er
 	return ok;
 }
 
+static bool amp_lyrics_override_path(const char *path, char *out, size_t out_size) {
+	if (!path || !out || out_size == 0 || !ampstream_owns(path)) {
+		return false;
+	}
+	ampapi_song_t song;
+	if (!ampstream_song_for(path, &song)) {
+		return false;
+	}
+	const char *src = song_play_id(&song);
+	if (!src || !src[0]) {
+		return false;
+	}
+	char safe[96] = "";
+	for (size_t i = 0; src[i] && i + 1 < sizeof(safe); i++) {
+		unsigned char c = (unsigned char)src[i];
+		safe[i] = ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+				   (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.')
+					  ? (char)c
+					  : '_';
+		safe[i + 1] = '\0';
+	}
+	if (!safe[0]) {
+		return false;
+	}
+	char dir[800];
+	if (!amp_state_dir_path(dir, sizeof(dir))) {
+		return false;
+	}
+	int n = snprintf(out, out_size, "%s/lyrics-%.80s.lrc", dir, safe);
+	return n > 0 && (size_t)n < out_size;
+}
+
+bool ampstream_lyrics_override_load(const char *path, char **lrc) {
+	if (lrc) {
+		*lrc = NULL;
+	}
+	if (!lrc) {
+		return false;
+	}
+	char file[1024];
+	if (!amp_lyrics_override_path(path, file, sizeof(file))) {
+		return false;
+	}
+	FILE *f = fopen(file, "rb");
+	if (!f) {
+		return false;
+	}
+	if (fseek(f, 0, SEEK_END) != 0) {
+		fclose(f);
+		return false;
+	}
+	long size = ftell(f);
+	if (size <= 0 || size > 2 * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return false;
+	}
+	char *buf = malloc((size_t)size + 1);
+	if (!buf) {
+		fclose(f);
+		return false;
+	}
+	size_t got = fread(buf, 1, (size_t)size, f);
+	bool ok = fclose(f) == 0 && got > 0;
+	if (!ok) {
+		free(buf);
+		return false;
+	}
+	buf[got] = '\0';
+	*lrc = buf;
+	return true;
+}
+
+bool ampstream_lyrics_override_save(const char *path, const char *lrc) {
+	if (!lrc || !lrc[0]) {
+		return false;
+	}
+	char file[1024];
+	if (!amp_lyrics_override_path(path, file, sizeof(file))) {
+		return false;
+	}
+	size_t len = strlen(lrc);
+	if (len > 2 * 1024 * 1024) {
+		return false;
+	}
+	if (!amp_dir_ensure(file)) {
+		return false;
+	}
+	char tmp[1080];
+	snprintf(tmp, sizeof(tmp), "%.1024s.part", file);
+	FILE *f = fopen(tmp, "wb");
+	bool ok = f != NULL;
+	if (ok) {
+		ok = fwrite(lrc, 1, len, f) == len;
+		if (ok && lrc[len - 1] != '\n') {
+			ok = fputc('\n', f) != EOF;
+		}
+		ok = fflush(f) == 0 && ok;
+		ok = fsync(fileno(f)) == 0 && ok;
+		if (fclose(f) != 0) {
+			ok = false;
+		}
+	}
+	if (ok && rename(tmp, file) != 0) {
+		ok = false;
+	}
+	if (!ok) {
+		unlink(tmp);
+	}
+	return ok;
+}
+
 bool ampstream_take_error(char *out, size_t size) {
 	pthread_mutex_lock(&lock);
 	if (!last_error[0] && wanted_slot >= 0) {

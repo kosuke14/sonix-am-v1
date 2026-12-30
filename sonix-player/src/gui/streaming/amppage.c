@@ -16,7 +16,6 @@
 #include "src/gui/streaming/qobuzart.h"
 #include "src/system/audio/audio.h"
 #include "src/system/core/config.h"
-#include "src/system/core/json.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
@@ -53,7 +52,7 @@ lv_obj_t *amp_screen;
 static lv_obj_t *settings_screen, *edit_screen, *list_screen, *login_screen;
 static lv_obj_t *list_container, *list_title;
 static lv_obj_t *account_value;
-static lv_obj_t *login_row, *signout_row, *test_row, *account_row;
+static lv_obj_t *login_row, *signout_row, *account_row;
 static lv_obj_t *quality_card, *note_quality, *note_2fa, *note_settings;
 static lv_obj_t *quality_pill[4], *quality_pills_parent;
 static lv_obj_t *atmos_card, *atmos_switch, *note_atmos;
@@ -61,13 +60,12 @@ static lv_obj_t *cache_card, *cache_switch, *note_cache;
 static lv_obj_t *cache_stats_card, *cache_clear_row;
 static lv_obj_t *cache_usage_value, *cache_free_value;
 static lv_obj_t *cache_usage_bar, *cache_free_bar;
-static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
+static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon;
 static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
 static gui_config_t *config;
 static bool busy;
 static bool busy_modal; // only auth/action jobs still use the toast busy card
-static bool remember_checked; // the private file exists; the switch mirrors it
 static char pending_user[128], pending_pass[128]; // wiped once the outcome is in
 static lv_obj_t *resume_button;
 
@@ -174,7 +172,6 @@ typedef struct {
 	char album_id[128]; // the collection id a JOB_ALBUM/JOB_DRILL/JOB_STATION page lists
 	int view;		   // the list view a JOB_SEARCH/JOB_DRILL serves
 	bool library;	   // the drill-down reads the account's own, not the catalog
-	bool test;		   // a JOB_ME the user asked for: its result may toast
 	int offset;		   // pagination offset for a list job
 	bool append;	   // append this page instead of replacing the list
 	bool shuffle;	   // JOB_PLAY_COLLECTION: shuffle the fetched tracks
@@ -970,144 +967,29 @@ static void page_left_cb(lv_event_t *e) {
 }
 
 // ---------------------------------------------------------------------------
-// the settings draft: the native config is saved; the credentials are only
-// kept when the Remember-password switch says so, in a private file of their own
+// The native config is saved; credentials never are. Older builds stored the
+// password in this private file, so remove any copy left on the card.
 // ---------------------------------------------------------------------------
 
-static char draft_user[128], draft_pass[128]; // the login screen's fields
-static char creds_path[600];
+static char draft_user[128]; // the login screen's Apple ID field
 
-// The remembered password lives beside the config as a 0600 JSON file, the
-// subsonic page's pattern: a private file the user opted into, never a config
-// key, written through a .tmp and renamed so a half-write reads as nothing.
-static void creds_path_init(void) {
-	creds_path[0] = '\0';
+static void legacy_credentials_remove(void) {
 	const char *path = config_path();
-	if (path && path[0] && strlen(path) < sizeof(creds_path) - 40) {
-		snprintf(creds_path, sizeof(creds_path), "%s", path);
-		char *slash = strrchr(creds_path, '/');
-		if (slash) {
-			slash[1] = '\0';
-		} else {
-			creds_path[0] = '\0';
-		}
-		strcat(creds_path, "amp-credentials.json");
+	if (!path || !path[0]) {
+		return;
 	}
-}
-
-// A JSON string with the quotes escaped. False when the card refused a byte.
-static bool creds_write_string(FILE *f, const char *s) {
-	if (fputc('"', f) == EOF) {
-		return false;
+	char file[600];
+	if (snprintf(file, sizeof(file), "%s", path) >= (int)sizeof(file)) {
+		return;
 	}
-	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-		if (*p == '"' || *p == '\\') {
-			if (fputc('\\', f) == EOF || fputc(*p, f) == EOF) {
-				return false;
-			}
-		} else if (*p < 32) {
-			if (fprintf(f, "\\u%04x", *p) < 0) {
-				return false;
-			}
-		} else if (fputc(*p, f) == EOF) {
-			return false;
-		}
+	char *slash = strrchr(file, '/');
+	if (!slash) {
+		return;
 	}
-	return fputc('"', f) != EOF;
-}
-
-static bool creds_save(const char *user, const char *pass) {
-	if (!creds_path[0] || !user[0] || !pass[0]) {
-		return false;
-	}
-	char tmp[sizeof(creds_path) + 8];
-	snprintf(tmp, sizeof(tmp), "%s.tmp", creds_path);
-	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-	if (fd < 0) {
-		return false;
-	}
-	FILE *f = fdopen(fd, "w");
-	if (!f) {
-		close(fd);
-		unlink(tmp);
-		return false;
-	}
-	bool ok = fputs("{\"username\":", f) >= 0 && creds_write_string(f, user) &&
-			  fputs(",\"password\":", f) >= 0 && creds_write_string(f, pass) &&
-			  fputs("}\n", f) >= 0;
-	if (fflush(f) != 0 || fsync(fd) != 0) {
-		ok = false;
-	}
-	if (fclose(f) != 0) {
-		ok = false;
-	}
-	if (ok && rename(tmp, creds_path) != 0) {
-		ok = false;
-	}
-	if (!ok) {
-		unlink(tmp);
-	}
-	memset(tmp, 0, sizeof(tmp));
-	return ok;
-}
-
-// Reads the file back. Anything amiss -- size, permissions, shape -- reads as
-// nothing remembered, and the file is removed rather than retried.
-static bool creds_load(char *user, size_t user_size, char *pass, size_t pass_size) {
-	user[0] = '\0';
-	pass[0] = '\0';
-	if (!creds_path[0]) {
-		return false;
-	}
-	int fd = open(creds_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0) {
-		return false;
-	}
-	struct stat st;
-	bool ok = false;
-	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < 8192 &&
-		(st.st_mode & 0777) == 0600) {
-		char text[8192];
-		FILE *f = fdopen(fd, "r");
-		if (f) {
-			size_t n = fread(text, 1, sizeof(text) - 1, f);
-			text[n] = '\0';
-			json_doc_t doc;
-			if (!ferror(f) && json_parse(text, &doc)) {
-				int root = json_root(&doc);
-				ok = json_str_exact(&doc, json_get(&doc, root, "username"), user, user_size) &&
-					 json_str_exact(&doc, json_get(&doc, root, "password"), pass, pass_size) &&
-					 user[0] && pass[0];
-				json_free(&doc);
-			}
-			fclose(f);
-			fd = -1;
-			ok = ok || (unlink(creds_path) == 0);
-		}
-	}
-	if (fd >= 0) {
-		close(fd);
-	}
-	if (!ok) {
-		user[0] = '\0';
-		pass[0] = '\0';
-	}
-	return ok;
-}
-
-static void creds_forget(void) {
-	if (creds_path[0]) {
-		unlink(creds_path);
-	}
-	remember_checked = false;
-}
-
-static void draft_load(void) {
-	remember_checked = creds_load(draft_user, sizeof(draft_user), draft_pass, sizeof(draft_pass));
-	if (!remember_checked) {
-		draft_user[0] = '\0';
-		draft_pass[0] = '\0';
-	}
+	slash[1] = '\0';
+	size_t len = strlen(file);
+	snprintf(file + len, sizeof(file) - len, "%s", "amp-credentials.json");
+	unlink(file);
 }
 
 static void format_cache_bytes(unsigned long long bytes, char *out, size_t size) {
@@ -1255,7 +1137,7 @@ static void cache_clear_cb(lv_event_t *e) {
 static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
-	lv_obj_t *const always[] = {quality_card, test_row, note_settings, note_quality, atmos_card,
+	lv_obj_t *const always[] = {quality_card, note_settings, note_quality, atmos_card,
 								note_atmos, cache_card, note_cache, cache_stats_card,
 								cache_clear_row};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
@@ -1308,13 +1190,6 @@ static void settings_refresh(void) {
 		}
 	}
 	cache_stats_refresh();
-	if (remember_switch) {
-		if (remember_checked) {
-			lv_obj_add_state(remember_switch, LV_STATE_CHECKED);
-		} else {
-			lv_obj_remove_state(remember_switch, LV_STATE_CHECKED);
-		}
-	}
 }
 
 static void update_main_ui(void);
@@ -1541,27 +1416,16 @@ static void cache_cb(lv_event_t *e) {
 }
 
 // ---------------------------------------------------------------------------
-// the settings page: connect saves the draft, the sign-in rows drive the flow
+// the settings page: the sign-in rows drive the flow
 // ---------------------------------------------------------------------------
-
-static void test_cb(lv_event_t *e) {
-	(void)e;
-	if (busy) {
-		return;
-	}
-	// The user asked: its answer may toast. The page-open refresh of the
-	// same kind stays silent -- a network failure at page-open time must
-	// not greet the user with an error they did not ask for.
-	job_t job = {.kind = JOB_ME, .test = true};
-	submit(&job);
-}
 
 // The whole sign-in runs from this device: the Apple ID and password typed
 // here and the 2FA code Apple sends typed here, with the native Android Store
 // flow doing the network legwork for this session.
 // Sign-in happens on its own screen, the qobuz page's shape: two fields, the
-// password shown as dots from the first keystroke with an eye to reveal, and
-// the remember switch under them. The keyboard's ok starts the flow.
+// password shown as dots from the first keystroke with an eye to reveal. The
+// keyboard's ok starts the flow. Only the Apple ID is ever kept, and only when
+// the user asks for it on sign-out.
 static void login_eye_refresh(void) {
 	bool hidden = lv_textarea_get_password_mode(login_pass_field);
 	lv_image_set_src(login_eye_icon, hidden ? &icon_eye : &icon_eye_off);
@@ -1587,48 +1451,16 @@ static void login_field_focus_cb(lv_event_t *e) {
 	login_focus_field(lv_event_get_target(e));
 }
 
-static void remember_maybe_save(void) {
-	// The account name rides the config either way: the account row and the
-	// library's greeting read it, and it is not a secret.
-	if (pending_user[0]) {
-		config_set("applemusic", "last_apple_id", pending_user);
-		config_save();
-	}
-	if (!remember_checked) {
-		return;
-	}
-	if (pending_user[0] && pending_pass[0]) {
-		creds_save(pending_user, pending_pass);
-	}
-	// The pending pair STAYS: the second-factor hop re-runs the login with
-	// it, and wiping it here would send that hop an empty username
-	// ("Username is invalid"). The worker wipes the pair once the flow ends.
-}
-
-static void remember_cb(lv_event_t *e) {
-	bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-	if (!on) {
-		creds_forget();
-		return;
-	}
-	// Arm immediately: what the fields held is what gets remembered, typed or
-	// mistyped, signed in or not -- the user said so, that is the whole point.
-	remember_checked = true;
-	if (draft_user[0] && draft_pass[0]) {
-		creds_save(draft_user, draft_pass);
-	}
-}
-
 static void open_login_cb(lv_event_t *e) {
 	(void)e;
 	if (busy || switcher_back_drag_active()) {
 		return;
 	}
-	// The remembered credentials prefill the fields; without them the sign-in
-	// starts blank and the switch is off.
-	draft_load();
+	// The remembered Apple ID prefills the field; the password is always blank.
+	const char *saved = config_get("applemusic", "last_apple_id", "");
+	snprintf(draft_user, sizeof(draft_user), "%s", saved ? saved : "");
 	lv_textarea_set_text(login_user_field, draft_user);
-	lv_textarea_set_text(login_pass_field, remember_checked ? draft_pass : "");
+	lv_textarea_set_text(login_pass_field, "");
 	lv_textarea_set_password_mode(login_pass_field, true);
 	login_eye_refresh();
 	keyboard_reset(login_keyboard);
@@ -1647,10 +1479,12 @@ static void login_accept_cb(lv_event_t *e) {
 		toast_error("amp_missing_credentials");
 		return;
 	}
-	remember_checked = lv_obj_has_state(remember_switch, LV_STATE_CHECKED);
 	snprintf(pending_user, sizeof(pending_user), "%s", user);
 	snprintf(pending_pass, sizeof(pending_pass), "%s", pass);
-	remember_maybe_save();
+	// The account row and the library's greeting read this, and the sign-out
+	// question decides whether it stays for the next sign-in.
+	config_set("applemusic", "last_apple_id", pending_user);
+	config_save();
 	job_t job = {.kind = JOB_LOGIN};
 	snprintf(job.username, sizeof(job.username), "%s", user);
 	snprintf(job.password, sizeof(job.password), "%s", pass);
@@ -1662,13 +1496,34 @@ static void login_accept_cb(lv_event_t *e) {
 	switch_screen(amp_screen);
 }
 
+static void logout_remember_cb(void *user) {
+	(void)user;
+	job_t job = {.kind = JOB_LOGOUT};
+	submit(&job);
+}
+
+static void logout_forget_cb(void *user) {
+	(void)user;
+	config_set("applemusic", "last_apple_id", "");
+	config_save();
+	job_t job = {.kind = JOB_LOGOUT};
+	submit(&job);
+}
+
 static void logout_cb(lv_event_t *e) {
 	(void)e;
 	if (busy || switcher_back_drag_active()) {
 		return;
 	}
-	job_t job = {.kind = JOB_LOGOUT};
-	submit(&job);
+	const char *saved = config_get("applemusic", "last_apple_id", "");
+	if (!saved || !saved[0]) {
+		job_t job = {.kind = JOB_LOGOUT};
+		submit(&job);
+		return;
+	}
+	confirm_show_with_cancel("amp_signout_remember_title", "amp_signout_remember_note",
+							 "amp_signout_remember_yes", logout_remember_cb, NULL,
+							 "amp_signout_remember_no", logout_forget_cb, NULL);
 }
 
 // The 2FA hop: digits only, six of them, and nothing kept after the job.
@@ -4292,7 +4147,6 @@ static void open_settings_cb(lv_event_t *e) {
 	if (busy) {
 		invalidate_job();
 	}
-	draft_load();
 	settings_refresh();
 	switch_screen(settings_screen);
 	// The account row reads a fresh snapshot rather than remembering last
@@ -5604,7 +5458,7 @@ void amppage_init(gui_config_t *cfg) {
 		config_save();
 	}
 	recent_searches_load();
-	creds_path_init(); // the remembered credentials have a place to live now
+	legacy_credentials_remove(); // no password file is kept any more
 	ampnative_set_root(storage_sd_root());
 	anisette_set_root(storage_sd_root());
 	anisette_set_server(config_get("applemusic", "anisette_url", ""));
@@ -5626,7 +5480,6 @@ void amppage_init(gui_config_t *cfg) {
 	// needs no extra setup step before signing in.
 	settings_screen = screen();
 	lv_obj_t *container = settingsrow_page(settings_screen, config, "amp_wrapper_settings");
-	settingsrow_toggle(container, "amp_remember_password", &remember_switch, remember_cb);
 	login_row = settingsrow_action(container, "amp_sign_in", open_login_cb, NULL);
 	settingsrow_add_icon(login_row, &icon_check, THEME_SEMANTIC_GREEN);
 	account_row = settingsrow_add(container, "amp_account", &account_value, NULL, NULL);
@@ -5661,14 +5514,12 @@ void amppage_init(gui_config_t *cfg) {
 
 	signout_row = settingsrow_action(container, "amp_sign_out", logout_cb, NULL);
 	settingsrow_add_icon(signout_row, &icon_close, THEME_SEMANTIC_RED);
-	test_row = settingsrow_action(container, "amp_connect_save", test_cb, NULL);
-	settingsrow_add_icon(test_row, &icon_wifi_high, THEME_SEMANTIC_GREEN);
 	note_settings = add_note(container, "amp_settings_note");
 	note_2fa = add_note(container, "amp_2fa_note");
 	player_sheet_attach_drag(container, true);
 
 	// The sign-in screen: Apple ID and password, dots and the eye, the
-	// remember switch, the keyboard's ok to start.
+	// keyboard's ok to start.
 	login_screen = screen();
 	settingsrow_title(login_screen, config, "amp_sign_in");
 	int top = settingsrow_content_top(config);
@@ -6029,7 +5880,7 @@ static void poll_cb(lv_timer_t *timer) {
 				// The page-open session refresh is not a message the user
 				// asked for: the account row already says the state. Only
 				// user-initiated jobs toast their errors.
-				if (result->job.kind != JOB_ME || result->job.test) {
+				if (result->job.kind != JOB_ME) {
 					toast_error(result->error[0] ? result->error : "ampapi_failed");
 				}
 				if (result->job.kind == JOB_HOME || result->job.kind == JOB_NEW ||
@@ -6179,17 +6030,9 @@ static void poll_cb(lv_timer_t *timer) {
 				toast_success("amp_signed_in_ok");
 				login_ok = true;
 			} else if (result->job.kind == JOB_LOGOUT) {
-				creds_forget(); // a signed-out account leaves nothing behind
+				legacy_credentials_remove(); // a signed-out account leaves no secrets behind
 				toast_success("amp_signed_out");
 				logout_ok = true;
-			} else if (result->job.kind == JOB_ME) {
-				// Only the test row's answer toasts -- the account row
-				// already says the state, and the page-open refresh must
-				// not greet the user with an error they did not ask for.
-				if (result->job.test && result->job.serial == latest &&
-					settings_screen && lv_screen_active() == settings_screen) {
-					toast_success(result->signed_in ? "amp_connected" : "amp_not_signed_in");
-				}
 			}
 			// The account row follows the native session state, whatever
 			// the job was.

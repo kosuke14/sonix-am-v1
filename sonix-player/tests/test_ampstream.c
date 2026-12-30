@@ -800,6 +800,24 @@ int main(void) {
 	assert(!ampstream_queue_has_play_id("9900000001"));
 	assert(!ampstream_queue_has_play_id(NULL));
 
+	// ---- chosen LRCLIB lyrics are cached by catalog id for the stream ----
+	char *lrc = NULL;
+	assert(!ampstream_lyrics_override_load(g_paths[0], &lrc));
+	assert(lrc == NULL);
+	assert(ampstream_lyrics_override_save(g_paths[0], "[00:01.00]Hello"));
+	assert(ampstream_lyrics_override_load(g_paths[0], &lrc));
+	assert(lrc && strstr(lrc, "[00:01.00]Hello"));
+	free(lrc);
+	lrc = NULL;
+	assert(ampstream_lyrics_override_save(g_paths[0], "[00:02.00]Bye"));
+	assert(ampstream_lyrics_override_load(g_paths[0], &lrc));
+	assert(lrc && strstr(lrc, "[00:02.00]Bye") && !strstr(lrc, "Hello"));
+	free(lrc);
+	lrc = NULL;
+	assert(!ampstream_lyrics_override_load(g_paths[1], &lrc));
+	assert(!ampstream_lyrics_override_save("local.m4a", "[00:01.00]No"));
+	assert(!ampstream_lyrics_override_save(g_paths[0], ""));
+
 	// ---- the pipeline: the whole producer, end to end ----
 	assert(ampstream_start_state(NULL) == AMPSTREAM_START_FAILED);
 	ampstream_prepare(g_paths[0], sizeof(g_paths[0]));

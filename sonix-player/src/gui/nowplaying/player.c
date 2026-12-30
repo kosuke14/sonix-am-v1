@@ -2091,6 +2091,7 @@ static lv_obj_t *lyrics_view;
 static lv_obj_t *lyrics_note; // "no lyrics", in the middle of the column
 static lyrics_t lyrics_cur;
 static bool lyrics_loaded;		   // lyrics_cur belongs to lyrics_path, found or not
+static bool lyrics_catalog_source; // current words came from the Apple catalog, not LRCLIB
 static char lyrics_path[1024];	   // the file the view is for
 static unsigned lyrics_generation; // stale answers from the loader are dropped
 static int lyrics_lit = -1;		   // the line drawn as being sung
@@ -2210,6 +2211,7 @@ typedef struct {
 	char album[256];
 	int duration; // seconds, for the LRCLIB search of a local file
 	bool from_stream; // no file behind the path: Apple Music answers in memory only
+	bool from_catalog; // the stream's words came from Apple's catalog TTML
 	lyrics_t lyrics;
 	int offset_ms;
 } lyrics_job_t;
@@ -2223,6 +2225,7 @@ static void lyrics_arrived(void *user) {
 		lyrics_free(&lyrics_cur);
 		lyrics_cur = job->lyrics; // handed over, found or empty
 		lyrics_loaded = true;
+		lyrics_catalog_source = job->from_catalog;
 		lyrics_offset_ms = lyrics_offset_saved_ms = job->offset_ms;
 		lyrics_header_sync(lyrics_progress == LYRICS_FULL);
 		lyrics_fill();
@@ -2238,13 +2241,26 @@ static void *lyrics_worker(void *arg) {
 	thread_set_background_level(true);
 	if (job->from_stream) {
 		// An Apple Music stream has no file to carry an .lrc beside and no
-		// tags to read: the catalog's own lyrics answer for the song, and the
-		// words live in memory for this play only.
+		// tags to read: the catalog's own lyrics answer for the song, and a
+		// chosen LRCLIB override is the fallback when the catalog has none.
+		bool have = false;
 		char *ttml = NULL;
 		char error[192] = "";
 		if (ampstream_lyrics_ttml(job->path, &ttml, error, sizeof(error)) && ttml) {
-			lyrics_from_ttml(ttml, &job->lyrics);
+			have = lyrics_from_ttml(ttml, &job->lyrics);
 			free(ttml);
+		}
+		if (!have || job->lyrics.count == 0) {
+			if (have) {
+				lyrics_free(&job->lyrics);
+			}
+			char *lrc = NULL;
+			if (ampstream_lyrics_override_load(job->path, &lrc) && lrc) {
+				lyrics_from_text(lrc, &job->lyrics);
+				free(lrc);
+			}
+		} else {
+			job->from_catalog = true;
 		}
 	} else if (lyrics_load(job->path, job->title, &job->lyrics) && job->lyrics.synced) {
 		job->offset_ms = library_lyrics_offset(job->path);
@@ -2294,6 +2310,7 @@ static void lyrics_request(const device_state_t *state) {
 	snprintf(lyrics_path, sizeof(lyrics_path), "%s", state->current_file);
 	lyrics_free(&lyrics_cur);
 	lyrics_loaded = false;
+	lyrics_catalog_source = false;
 	lyrics_offset_ms = 0;
 	lyrics_tap_ms = -1;
 	lyrics_header_sync(lyrics_progress == LYRICS_FULL);
@@ -2717,7 +2734,7 @@ static void lyrics_settle(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Words from LRCLIB, for a file with none
+// Words from LRCLIB, for a local file or Apple Music track with none
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -2744,7 +2761,10 @@ static bool lyrics_fetching; // one search at a time
 static bool lyrics_search_current(const lyrics_query_t *query) {
 	device_state_t state;
 	device_state_get(&state);
-	return sheet_open && strcmp(state.current_file, query->path) == 0 && playing_local_file(&state);
+	if (!sheet_open || strcmp(state.current_file, query->path) != 0) {
+		return false;
+	}
+	return playing_local_file(&state) || ampstream_owns(state.current_file);
 }
 
 static void lyrics_download_cb(void *user);
@@ -2944,7 +2964,9 @@ static void lyrics_search_begin(bool ask_download) {
 	}
 	device_state_t state;
 	device_state_get(&state);
-	if (!sheet_open || !playing_local_file(&state)) {
+	bool local = playing_local_file(&state);
+	bool stream = ampstream_owns(state.current_file);
+	if (!sheet_open || (!local && !stream)) {
 		return;
 	}
 	snprintf(lyrics_query.path, sizeof(lyrics_query.path), "%s", state.current_file);
@@ -2982,7 +3004,7 @@ static void lyrics_find_cb(lv_event_t *e) {
 	}
 	device_state_t state;
 	device_state_get(&state);
-	if (ampstream_owns(state.current_file)) {
+	if (ampstream_owns(state.current_file) && lyrics_has_words() && lyrics_catalog_source) {
 		player_lyrics_reload(state.current_file); // ask Apple Music again
 	} else {
 		lyrics_search_begin(false);

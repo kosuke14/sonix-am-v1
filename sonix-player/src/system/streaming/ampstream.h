@@ -216,6 +216,13 @@ bool ampstream_ensure_cover(const char *path, char *out, size_t out_size);
 // document the catalog serves. `*ttml` is malloc'd and owned by the caller.
 bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t error_size);
 
+// LRCLIB lyrics the user picked for a queued Apple Music track, cached by its
+// catalog play id under .local/applemusic-cache. The catalog TTML still wins
+// when Apple has words; this is the fallback for tracks whose catalog entry
+// carries none. `*lrc` is malloc'd and owned by the caller.
+bool ampstream_lyrics_override_load(const char *path, char **lrc);
+bool ampstream_lyrics_override_save(const char *path, const char *lrc);
+
 // The queued catalog song a path names, for the track menu's download action.
 bool ampstream_song_for(const char *path, ampapi_song_t *out);
 

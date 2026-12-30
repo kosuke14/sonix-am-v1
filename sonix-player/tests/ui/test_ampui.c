@@ -2085,6 +2085,118 @@ static void test_stream_stopped_notice(void) {
 	printf("PASS stopped-stream notice carries the error and ignores running prefetch warnings\n");
 }
 
+static void wait_signed_out(void) {
+	for (int i = 0; i < 60 && test_signed_in; i++) {
+		usleep(20000);
+		lv_tick_inc(500);
+		lv_timer_handler();
+	}
+	for (int i = 0; i < 5; i++) {
+		usleep(10000);
+		lv_tick_inc(500);
+		lv_timer_handler();
+	}
+	assert(!test_signed_in);
+}
+
+// Let the settings page's session refresh finish so its rows accept the next
+// press (the page ignores actions while a job is in flight).
+static void settle_page_job(void) {
+	for (int i = 0; i < 20; i++) {
+		usleep(10000);
+		lv_tick_inc(500);
+		lv_timer_handler();
+	}
+}
+
+static void test_signout_remembers_apple_id_only(void) {
+	char legacy[600];
+	snprintf(legacy, sizeof(legacy), "%s/amp-credentials.json", card_root_buf);
+
+	// The settings page no longer offers a fake Connect/save row or a
+	// Remember-password switch.
+	test_signed_in = true;
+	config_set("applemusic", "last_apple_id", "saved@example.com");
+	config_save();
+	load_main_again();
+	lv_obj_t *user = button_with_icon(amp_screen, &icon_artist);
+	assert(user);
+	press(user);
+	settle_page_job();
+	assert(!find_label_with_text(lv_screen_active(), "Remember password"));
+	assert(!find_label_with_text(lv_screen_active(), "Connect / save"));
+
+	// Sign-out asks whether to keep the Apple ID, and "Don't remember" clears
+	// it while removing any legacy password file.
+	FILE *f = fopen(legacy, "w");
+	assert(f);
+	assert(fputs("{\"username\":\"saved@example.com\",\"password\":\"secret\"}\n", f) >= 0);
+	assert(fclose(f) == 0);
+	lv_obj_t *signout = button_with_label(lv_screen_active(), tr("amp_sign_out"));
+	assert(signout);
+	press(signout);
+	assert(confirm_up);
+	assert(strcmp(last_confirm_title, tr("amp_signout_remember_title")) == 0);
+	assert(last_confirm_ok && last_confirm_cancel);
+	last_confirm_cancel(last_confirm_cancel_user);
+	confirm_up = false;
+	wait_signed_out();
+	assert(strcmp(config_get("applemusic", "last_apple_id", ""), "") == 0);
+	assert(access(legacy, F_OK) != 0);
+
+	// With no saved ID, the sign-in screen starts blank.
+	load_main_again();
+	lv_obj_t *sign_in = button_with_label(lv_screen_active(), tr("amp_sign_in"));
+	assert(sign_in);
+	press(sign_in);
+	lv_obj_t *field = current_textarea();
+	assert(field);
+	assert(strcmp(lv_textarea_get_text(field), "") == 0);
+
+	// "Remember" keeps the Apple ID and prefills the next sign-in; the
+	// password field is always empty.
+	test_signed_in = true;
+	config_set("applemusic", "last_apple_id", "keep@example.com");
+	config_save();
+	load_main_again();
+	user = button_with_icon(amp_screen, &icon_artist);
+	assert(user);
+	press(user);
+	settle_page_job();
+	signout = button_with_label(lv_screen_active(), tr("amp_sign_out"));
+	assert(signout);
+	press(signout);
+	assert(confirm_up);
+	last_confirm_ok(last_confirm_user);
+	confirm_up = false;
+	wait_signed_out();
+	assert(strcmp(config_get("applemusic", "last_apple_id", ""), "keep@example.com") == 0);
+
+	load_main_again();
+	sign_in = button_with_label(lv_screen_active(), tr("amp_sign_in"));
+	assert(sign_in);
+	press(sign_in);
+	field = current_textarea();
+	assert(field);
+	assert(strcmp(lv_textarea_get_text(field), "keep@example.com") == 0);
+	// The password field beside it is blank (and password-masked).
+	uint32_t children = lv_obj_get_child_count(lv_screen_active());
+	int textareas = 0;
+	for (uint32_t i = 0; i < children; i++) {
+		lv_obj_t *child = lv_obj_get_child(lv_screen_active(), i);
+		if (!lv_obj_check_type(child, &lv_textarea_class)) {
+			continue;
+		}
+		if (textareas == 1) {
+			assert(strcmp(lv_textarea_get_text(child), "") == 0);
+			assert(lv_textarea_get_password_mode(child));
+		}
+		textareas++;
+	}
+	assert(textareas == 2);
+	printf("PASS sign-out asks to remember Apple ID only, never the password\n");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	char card[] = "/tmp/sonix-ampui-XXXXXX";
@@ -2122,6 +2234,7 @@ int main(int argc, char **argv) {
 	test_album_add_is_one_request();
 	test_offline_downloaded_only();
 	test_stream_stopped_notice();
+	test_signout_remembers_apple_id_only();
 
 	printf("ampui tests passed\n");
 	return 0;

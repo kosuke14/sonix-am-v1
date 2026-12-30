@@ -22,8 +22,9 @@ player.
 2. Open **Streaming → Apple Music → Apple Music settings** and sign in with
    your **Apple ID**. When Apple asks for the second factor, type the code from
    your other device and send it.
-3. The account row shows whose session is live; **Sign out** ends it and clears
-   the remembered credentials if **Remember password** was on.
+3. The account row shows whose session is live. **Sign out** ends it and asks
+   whether to remember the Apple ID for the next sign-in. The password is never
+   remembered.
 
 The sign-in runs on the V1 itself and speaks the Android Apple Music app
 (6.5.3) flow in C: it fetches Apple's bag, opens a SAP setup session with the
@@ -36,9 +37,10 @@ Store-Front are then exchanged for the AMP developer token
 drive catalog, lyrics and playback requests. The FairPlay `/music/fps` call
 uses the same Store cookies, AMD headers and SAP action signature.
 
-The password lives in memory only while the flow runs, unless **Remember
-password** is on — then it is written `0600` to a private device-local file,
-never to the card. The Store session lives under
+The password lives in memory only while the flow runs and is never written to
+the card; only the Apple ID can be remembered, and the sign-out prompt decides
+whether it stays for the next sign-in. Any password file left by an older build
+is removed. The Store session lives under
 `.local/amp-account/session.txt`; the local Android device identity and
 provisioned Store profile live under `.local/amp-account/device.txt`.
 
@@ -52,7 +54,7 @@ V1's small panel:
   password and two-factor code; after success the app lands on Home.
 - **Top bar** — the current tab title on the left and a circular **profile**
   button on the top right. Tapping the profile button opens Apple Music
-  settings (account, sound quality, Dolby Atmos, remember password, sign out).
+  settings (account, sound quality, Dolby Atmos, cache, sign out).
 - **Bottom tab bar** — **Home**, **New**, **Radio**, **Library** and
   **Search**, each with an icon and label. The selected tab uses the theme
   accent; inactive tabs stay secondary.
@@ -121,8 +123,10 @@ another signed-in device and does not appear in the account's play history.
   appear in the library like anything else on the card, and **Delete track**
   removes them.
 - **Lyrics** — synced and unsynced words come from Apple Music's own catalog
-  endpoint as TTML, rendered on the lyrics overlay. Apple Music tracks do not
-  query LRCLIB.
+  endpoint as TTML, rendered on the lyrics overlay. When the catalog has no
+  lyrics for a track, the same swipe (or the lyrics search button) offers to
+  search LRCLIB; a chosen result is cached by catalog ID under
+  `.local/applemusic-cache` so it displays for the streamed track.
 - **Resume playback** — if Apple Music was closed with a track loaded, Home
   shows a **Resume playback** button at the top with the saved track and
   position. Tapping it restores the queue, playback mode, station and Autoplay

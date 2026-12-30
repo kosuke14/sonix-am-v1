@@ -258,9 +258,17 @@ static bool lrc_path_for(const char *path, char *out, size_t size) {
 	return n > 0 && (size_t)n < size;
 }
 
+// Apple Music streams have no local file for a sidecar; ampstream keeps their
+// chosen LRCLIB lyrics by catalog id in .local/applemusic-cache. Weak so the
+// standalone LRCLIB suites still link without the streaming stack.
+__attribute__((weak)) bool ampstream_lyrics_override_save(const char *path, const char *lrc);
+
 // Written to a temporary name and renamed, so a card pulled halfway leaves no
 // half file for lyrics_load() to find.
 bool lrclib_save(const char *path, const char *text) {
+	if (path && strncmp(path, "amp://", 6) == 0) {
+		return ampstream_lyrics_override_save && ampstream_lyrics_override_save(path, text);
+	}
 	char target[1100], temp[1110];
 	if (!path || !text || !lrc_path_for(path, target, sizeof(target))) {
 		return false;
