@@ -539,7 +539,7 @@ a self-signed certificate), and HLS.
   pressable control shows an accent-coloured ripple from the touch point,
   clipped to the control's rounded bounds. While the finger is held it expands
   with a slow ease-out and holds at full size and peak opacity; releasing the
-  finger starts a fast ease-out fade-out. In a scrolling list the ripple travels
+  finger starts a 240 ms ease-out fade-out. In a scrolling list the ripple travels
   with its row and is clipped to the visible viewport. Screens and full-page
   gesture ground, layout containers (keyboard trays/rows, the player deck and
   artwork panel, lyric columns) and sliders are skipped, while the real controls

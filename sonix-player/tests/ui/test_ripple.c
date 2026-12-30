@@ -135,8 +135,8 @@ int main(void) {
 	assert(w3 > w2);
 	assert(o3 == o1);
 
-	// Release starts the fast fade; it is finished well before the old press
-	// duration and removes its own objects.
+	// Release starts a shorter ease-out fade; it is still visible partway
+	// through (not an instant blink) and removes its own objects at the end.
 	release_at(indev, 55, 60);
 	lv_tick_inc(20);
 	lv_timer_handler();
@@ -144,7 +144,13 @@ int main(void) {
 	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
 	lv_opa_t ofade = lv_obj_get_style_bg_opa(dot, LV_PART_MAIN);
 	assert(ofade < o3);
-	lv_tick_inc(180);
+	lv_tick_inc(120);
+	lv_timer_handler();
+	lv_obj_update_layout(wrap);
+	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
+	lv_opa_t omid = lv_obj_get_style_bg_opa(dot, LV_PART_MAIN);
+	assert(omid > LV_OPA_TRANSP && omid < ofade);
+	lv_tick_inc(160);
 	lv_timer_handler();
 	assert(lv_obj_get_child_count(lv_layer_top()) == top);
 
@@ -162,6 +168,12 @@ int main(void) {
 	lv_color_t row_bg = LV_COLOR_MAKE(48, 48, 48);
 	lv_obj_set_style_bg_color(row, row_bg, 0);
 	lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+	// A clickable text wrapper with no callback of its own must resolve to the
+	// row control behind it (Wi-Fi/Bluetooth rows are built this way).
+	lv_obj_t *row_text = lv_obj_create(row);
+	lv_obj_remove_style_all(row_text);
+	lv_obj_set_pos(row_text, 5, 5);
+	lv_obj_set_size(row_text, 90, 30);
 	lv_obj_t *spacer = lv_obj_create(list);
 	lv_obj_set_pos(spacer, 0, 90);
 	lv_obj_set_size(spacer, 110, 100);
@@ -195,7 +207,7 @@ int main(void) {
 	lv_obj_get_coords(row, &ra);
 	assert(sa.y1 == 100 && sa.y2 == ra.y2);
 	release_at(indev, 150, 160);
-	lv_tick_inc(200);
+	lv_tick_inc(320);
 	lv_timer_handler();
 	assert(lv_obj_get_child_count(lv_layer_top()) == top);
 	lv_obj_delete(list);
@@ -229,7 +241,7 @@ int main(void) {
 	lv_obj_get_coords(kwrap, &a);
 	assert(a.x1 == b.x1 && a.y1 == b.y1 && a.x2 == b.x2 && a.y2 == b.y2);
 	release_at(indev, kx, ky);
-	lv_tick_inc(200);
+	lv_tick_inc(320);
 	lv_timer_handler();
 	assert(lv_obj_get_child_count(lv_layer_top()) == top);
 	lv_obj_delete(tray);
@@ -322,7 +334,7 @@ int main(void) {
 	lv_timer_handler();
 	assert(lv_obj_get_child_count(lv_layer_top()) == top + 1);
 	release_at(indev, 55, 60);
-	lv_tick_inc(200);
+	lv_tick_inc(320);
 	lv_timer_handler();
 	assert(lv_obj_get_child_count(lv_layer_top()) == top);
 

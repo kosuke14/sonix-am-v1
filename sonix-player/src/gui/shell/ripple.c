@@ -15,11 +15,11 @@
 // its child, and sits on the top layer so it is never covered by the page it
 // belongs to; the child is the circle. While the finger is down it expands
 // with a slightly slow ease-out and then holds at its full radius and peak
-// opacity, like Material Design 3. Releasing the finger starts a much faster
+// opacity, like Material Design 3. Releasing the finger starts a shorter
 // ease-out fade (finishing the expansion if the tap was short).
 
 #define RIPPLE_PRESS_MS 480
-#define RIPPLE_RELEASE_MS 140
+#define RIPPLE_RELEASE_MS 240
 #define RIPPLE_PROGRESS_MAX 1024
 #define RIPPLE_PEAK_OPA 64
 // A pressed control is nested in at most a handful of scroll containers. The
@@ -313,6 +313,36 @@ static bool ripple_has_pointer_cb(lv_obj_t *target) {
 	return false;
 }
 
+// Resolve the pressed object to the control that should own the ripple. Many
+// rows are lv_btn controls with a click callback, but their text/icon wrapper
+// is another plain lv_obj that LVGL's hit-test picks first (and that has no
+// callback of its own, only bubbling). Walk up to the nearest clickable
+// control, stopping at an ignored surface or a non-control ancestor so ground
+// and layout containers never ripple. Buttons are eligible even without a
+// callback because some keyboard keys rely on the caller/bubbling.
+static lv_obj_t *ripple_resolve_target(lv_obj_t *pressed) {
+	if (!pressed) {
+		return NULL;
+	}
+	for (lv_obj_t *obj = pressed; obj; obj = lv_obj_get_parent(obj)) {
+		if (lv_obj_get_user_flag(obj, RIPPLE_IGNORE_USER_FLAG)) {
+			return NULL;
+		}
+		if (!lv_obj_get_parent(obj) || obj == lv_screen_active() || obj == lv_layer_top() ||
+			obj == lv_layer_bottom() || obj == lv_layer_sys()) {
+			return NULL;
+		}
+		if (lv_obj_check_type(obj, &lv_slider_class)) {
+			return NULL;
+		}
+		if (lv_obj_is_clickable(obj) &&
+			(lv_obj_check_type(obj, &lv_button_class) || ripple_has_pointer_cb(obj))) {
+			return obj;
+		}
+	}
+	return NULL;
+}
+
 static bool ripple_target_ok(lv_obj_t *target) {
 	if (!target || lv_obj_is_hidden(target)) {
 		return false;
@@ -426,7 +456,7 @@ static void ripple_indev_cb(lv_event_t *e) {
 	if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) {
 		return;
 	}
-	lv_obj_t *target = (lv_obj_t *)lv_event_get_param(e);
+	lv_obj_t *target = ripple_resolve_target((lv_obj_t *)lv_event_get_param(e));
 	if (!ripple_target_ok(target)) {
 		return;
 	}
